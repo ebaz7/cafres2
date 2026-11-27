@@ -153,6 +153,23 @@ sync_git_origin() {
 clean_npm_leftovers() {
     if [ -d "node_modules" ]; then
         find node_modules -maxdepth 2 -name '.*-*' -exec rm -rf {} + 2>/dev/null || true
+        rm -rf node_modules/@tailwindcss/oxide* node_modules/.vite 2>/dev/null || true
+    fi
+}
+
+ensure_modern_npm() {
+    if ! command -v npm >/dev/null 2>&1; then
+        return 0
+    fi
+    local NPM_MAJOR
+    NPM_MAJOR=$(npm -v 2>/dev/null | cut -d. -f1)
+    if [ -n "$NPM_MAJOR" ] && [[ "$NPM_MAJOR" =~ ^[0-9]+$ ]] && [ "$NPM_MAJOR" -lt 10 ]; then
+        echo "[i] Upgrading legacy npm $(npm -v 2>/dev/null) -> npm@10 (fixes @tailwindcss/oxide ENOENT & speeds up install)..."
+        npm install -g npm@10 --no-audit --no-fund --fetch-timeout=30000 --registry="https://registry.npmjs.org" >/dev/null 2>&1 \
+            || npm install -g npm@10 --no-audit --no-fund --fetch-timeout=30000 --registry="https://registry.npmmirror.com" >/dev/null 2>&1 \
+            || true
+        hash -r 2>/dev/null || true
+        echo "[i] Active npm version: $(npm -v 2>/dev/null)"
     fi
 }
 
@@ -160,16 +177,21 @@ install_npm_dependencies() {
     local MODE="${1:-web}"
     export ELECTRON_SKIP_BINARY_DOWNLOAD=1
     export NODE_OPTIONS="--max-old-space-size=1536"
-    export npm_config_progress=false
-    export npm_config_maxsockets=2
+    export npm_config_progress=true
+    export npm_config_maxsockets=6
     export npm_config_audit=false
     export npm_config_fund=false
+    export npm_config_fetch_retries=3
+    export npm_config_fetch_retry_mintimeout=2000
+    export npm_config_fetch_retry_maxtimeout=10000
+    export npm_config_fetch_timeout=60000
 
     ensure_swap
+    ensure_modern_npm
 
-    local EXTRA_FLAGS=()
+    local EXTRA_FLAGS=(--no-audit --no-fund --prefer-offline --maxsockets=6)
     if [ "$MODE" = "web" ]; then
-        EXTRA_FLAGS+=(--omit=dev)
+        EXTRA_FLAGS+=(--omit=dev --no-package-lock)
     fi
 
     local REGISTRIES=(
@@ -181,29 +203,29 @@ install_npm_dependencies() {
         echo "[i] Installing npm dependencies (${MODE}) via ${REG}..."
         clean_npm_leftovers
         npm config set registry "$REG" 2>/dev/null || true
-        if npm install "${EXTRA_FLAGS[@]}" --no-audit --no-fund --maxsockets=2 --registry="$REG"; then
+        if npm install "${EXTRA_FLAGS[@]}" --registry="$REG"; then
             if [ "$MODE" = "web" ] && [ ! -d "node_modules/vite-plugin-pwa" ]; then
                 echo "[i] Installing vite-plugin-pwa for frontend build..."
-                npm install --omit=dev --no-save --no-package-lock --no-audit --no-fund --maxsockets=2 --registry="$REG" vite-plugin-pwa || true
+                npm install --omit=dev --no-save --no-package-lock --no-audit --no-fund --maxsockets=6 --registry="$REG" vite-plugin-pwa || true
             fi
             return 0
         fi
         echo "[!] Attempt failed; wiping partial node_modules and retrying ${REG} cleanly..."
         rm -rf node_modules 2>/dev/null || true
-        if npm install "${EXTRA_FLAGS[@]}" --no-audit --no-fund --maxsockets=2 --registry="$REG"; then
+        if npm install "${EXTRA_FLAGS[@]}" --registry="$REG"; then
             if [ "$MODE" = "web" ] && [ ! -d "node_modules/vite-plugin-pwa" ]; then
-                npm install --omit=dev --no-save --no-package-lock --no-audit --no-fund --maxsockets=2 --registry="$REG" vite-plugin-pwa || true
+                npm install --omit=dev --no-save --no-package-lock --no-audit --no-fund --maxsockets=6 --registry="$REG" vite-plugin-pwa || true
             fi
             return 0
         fi
         rm -rf node_modules 2>/dev/null || true
     done
-    echo "[!] Retrying npm install without lockfile pinning..."
+    echo "[!] Retrying npm install with legacy peer deps..."
     for REG in "${REGISTRIES[@]}"; do
         clean_npm_leftovers
-        if npm install "${EXTRA_FLAGS[@]}" --no-audit --no-fund --no-package-lock --legacy-peer-deps --maxsockets=2 --registry="$REG"; then
+        if npm install "${EXTRA_FLAGS[@]}" --no-package-lock --legacy-peer-deps --registry="$REG"; then
             if [ "$MODE" = "web" ] && [ ! -d "node_modules/vite-plugin-pwa" ]; then
-                npm install --omit=dev --no-save --no-package-lock --no-audit --no-fund --maxsockets=2 --registry="$REG" vite-plugin-pwa || true
+                npm install --omit=dev --no-save --no-package-lock --no-audit --no-fund --maxsockets=6 --registry="$REG" vite-plugin-pwa || true
             fi
             return 0
         fi
@@ -1854,9 +1876,13 @@ install_app() {
     # Ensure production frontend bundle exists
     if [ ! -f "$INSTALL_DIR/dist/index.html" ]; then
         echo "[i] Building production frontend bundle (this may take 1-2 minutes)..."
-        apt-get install -y nodejs npm || true
+        if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
+            apt-get install -y nodejs npm || true
+        fi
         export NODE_OPTIONS="--max-old-space-size=1536"
-        install_npm_dependencies && npm run build || true
+        if ! (install_npm_dependencies "web" && npm run build); then
+            echo "[!] WARNING: Frontend build failed! Check npm/vite output above."
+        fi
     else
         echo "[v] Pre-built production bundle (dist/index.html) ready!"
     fi
@@ -2003,9 +2029,13 @@ update_app_post_pull() {
 
     ensure_swap
     if [ -f "$INSTALL_DIR/package.json" ]; then
-        apt-get install -y nodejs npm || true
+        if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
+            apt-get install -y nodejs npm || true
+        fi
         export NODE_OPTIONS="--max-old-space-size=1536"
-        install_npm_dependencies && npm run build || true
+        if ! (install_npm_dependencies "web" && npm run build); then
+            echo "[!] WARNING: Frontend build failed! Previous dist/ may still be active."
+        fi
     fi
 
     local SERVER_IP
