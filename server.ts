@@ -1,0 +1,1007 @@
+import 'dotenv/config';
+import express from 'express';
+import path from 'path';
+import fs from 'fs';
+import os from 'os';
+import crypto from 'crypto';
+import https from 'https';
+import { fileURLToPath } from 'url';
+import { asc, eq } from 'drizzle-orm';
+import {
+  requireAuth,
+  signSessionToken,
+  verifyNormalizedPin,
+  type AuthRequest,
+  type StaffSessionUser,
+} from './src/middleware/auth.ts';
+import { db } from './src/db/index.ts';
+import { appUsers, settings } from './src/db/schema.ts';
+import {
+  exportFullDatabaseFromPg,
+  getDbMeta,
+  rawResetDatabaseInPg,
+  syncDatabaseIntoPg,
+  updateAutoBackupStatusInPg,
+  updateServerLicenseInSettings,
+} from './src/db/repository.ts';
+import {
+  exportPostgresSqlDumpFromPg,
+  parsePostgresSqlDumpToDataObject,
+  type PostgresBackupBundle,
+} from './src/db/pgBackup.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const MASTER_SECRET_SALT = 'ARKA_POS_OFFLINE_SECRET_SALT_2026_x987654321_REST_SYS';
+const MASTER_EMERGENCY_KEY = 'ARKA-9999-MASTER-OVERRIDE-KEY';
+
+let isAutoBackupRunning = false;
+
+function fnvFallbackHexNode(str: string): string {
+  let hash1 = 2166136261;
+  let hash2 = 30503041;
+  for (let i = 0; i < str.length; i++) {
+    const char = str.charCodeAt(i);
+    hash1 ^= char;
+    hash1 = Math.imul(hash1, 16777619);
+    hash2 ^= char;
+    hash2 = Math.imul(hash2, 16777619);
+  }
+  const h1Hex = (hash1 >>> 0).toString(16).padStart(8, '0');
+  const h2Hex = (hash2 >>> 0).toString(16).padStart(8, '0');
+  return h1Hex + h2Hex + h1Hex + h2Hex;
+}
+
+function isKeyValidForCodeNode(userKey: string, sysCode: string): { valid: boolean; isEmergency: boolean } {
+  if (!userKey || !sysCode) return { valid: false, isEmergency: false };
+  const cleanKey = String(userKey).trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const cleanEmergency = MASTER_EMERGENCY_KEY.replace(/[^A-Z0-9]/g, '');
+  if (cleanKey === cleanEmergency) {
+    return { valid: true, isEmergency: true };
+  }
+  const cleanCode = String(sysCode).trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const combined = `${cleanCode}_${MASTER_SECRET_SALT}`;
+  const shaHash = crypto.createHash('sha256').update(combined, 'utf8').digest('hex').substring(0, 16).toUpperCase();
+  const fnvHash = fnvFallbackHexNode(combined).substring(0, 16).toUpperCase();
+  if (cleanKey === shaHash || cleanKey === fnvHash) {
+    return { valid: true, isEmergency: false };
+  }
+  return { valid: false, isEmergency: false };
+}
+
+function buildPostgresBotCaption(
+  restaurantName: string,
+  counts: PostgresBackupBundle['counts'],
+  rev: number,
+  triggerLabel: string
+): string {
+  const nowStr = new Date().toLocaleString('fa-IR');
+  return (
+    `🐘 فایل پشتیبان جامع PostgreSQL آرکا سیستم\n` +
+    `🏢 نام مجموعه: ${restaurantName || 'آرکا'}\n` +
+    `⏰ زمان بکاپ: ${nowStr}\n` +
+    `🔔 نوع ارسال: ${triggerLabel}\n` +
+    `🧾 فاکتورها: ${counts.orders} | 📒 اسناد حسابداری: ${counts.journalVouchers}\n` +
+    `📦 تراکنش انبار: ${counts.inventoryTransactions} | 🧮 بستن صندوق: ${counts.cashClosures}\n` +
+    `🍽️ اقلام منو: ${counts.menuItems} | 🏦 بانک‌ها: ${counts.bankAccounts} | 👤 کاربران: ${counts.appUsers}\n` +
+    `🔖 نسخه دیتابیس PostgreSQL: v${rev}`
+  );
+}
+
+function sendBotMessageNode(
+  token: string,
+  chatId: string,
+  caption: string,
+  fileName: string,
+  fileContent: string,
+  platform: 'bale' | 'telegram',
+  contentType: string = 'application/sql; charset=utf-8'
+): Promise<{ ok: boolean; error?: string }> {
+  const host = platform === 'bale' ? 'tapi.bale.ai' : 'api.telegram.org';
+  const safeFileName =
+    path.basename(String(fileName || 'arka_pg_backup.sql')).replace(/[^a-zA-Z0-9._-]/g, '_') || 'arka_pg_backup.sql';
+
+  return new Promise((resolve) => {
+    const boundary = '----WebKitFormBoundary' + Math.random().toString(36).substring(2);
+    let bodyHead = '';
+    bodyHead += `--${boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n${chatId}\r\n`;
+    bodyHead += `--${boundary}\r\nContent-Disposition: form-data; name="caption"\r\n\r\n${caption}\r\n`;
+    bodyHead += `--${boundary}\r\nContent-Disposition: form-data; name="document"; filename="${safeFileName}"\r\nContent-Type: ${contentType}\r\n\r\n`;
+
+    const bodyTail = `\r\n--${boundary}--\r\n`;
+    const fileBuf = Buffer.from(fileContent, 'utf8');
+    const contentLength = Buffer.byteLength(bodyHead) + fileBuf.length + Buffer.byteLength(bodyTail);
+
+    const req = https.request(
+      {
+        hostname: host,
+        port: 443,
+        path: `/bot${encodeURIComponent(token)}/sendDocument`,
+        method: 'POST',
+        headers: {
+          'Content-Type': `multipart/form-data; boundary=${boundary}`,
+          'Content-Length': contentLength,
+        },
+      },
+      (res) => {
+        let resData = '';
+        res.on('data', (chunk) => {
+          resData += chunk;
+        });
+        res.on('end', () => {
+          try {
+            const parsed = JSON.parse(resData || '{}');
+            if (parsed.ok) {
+              resolve({ ok: true });
+            } else {
+              let errText = parsed.description || `کد ${res.statusCode}`;
+              if (errText.includes('chat not found') || errText.includes('blocked') || errText.includes('deactivated')) {
+                errText = `کاربر/ادمین با شناسه چت (${chatId}) هنوز ربات را استارت نکرده است.`;
+              }
+              resolve({ ok: false, error: errText });
+            }
+          } catch {
+            resolve({ ok: false, error: `پاسخ نامعتبر از سرور (کد ${res.statusCode})` });
+          }
+        });
+      }
+    );
+
+    req.on('error', (e) => {
+      resolve({ ok: false, error: `خطای شبکه‌ای: ${e.message}` });
+    });
+
+    req.write(bodyHead);
+    req.write(fileBuf);
+    req.write(bodyTail);
+    req.end();
+  });
+}
+
+function getOrCreateServerLicense(dataDir: string) {
+  const licenseFile = path.join(dataDir, 'server_license.json');
+  let record: any = null;
+  if (fs.existsSync(licenseFile)) {
+    try {
+      record = JSON.parse(fs.readFileSync(licenseFile, 'utf8'));
+    } catch {
+      record = null;
+    }
+  }
+
+  if (record && record.systemCode) {
+    if (record.licenseKey) {
+      const check = isKeyValidForCodeNode(record.licenseKey, record.systemCode);
+      record.isActivated = check.valid;
+      record.isEmergencyOverride = check.isEmergency;
+    } else {
+      record.isActivated = false;
+    }
+    return record;
+  }
+
+  const cpuModel = (os.cpus() && os.cpus()[0] && os.cpus()[0].model) || 'CPU';
+  const rawHw = `ARKA_CENTRAL_SRV_${os.hostname()}_${os.platform()}_${os.arch()}_${cpuModel}`;
+  const hash = crypto.createHash('sha256').update(rawHw, 'utf8').digest('hex').toUpperCase();
+  const systemCode = `ARKA-${hash.substring(0, 4)}-${hash.substring(4, 8)}-${hash.substring(8, 12)}`;
+
+  const initialRecord = {
+    systemCode,
+    isActivated: false,
+    licenseKey: '',
+    activatedAt: null,
+  };
+  try {
+    if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(licenseFile, JSON.stringify(initialRecord, null, 2), 'utf8');
+  } catch {
+    // ignore in read-only environment
+  }
+  return initialRecord;
+}
+
+function writeServerSidePostgresBackup(dataDir: string, sqlContent: string, reason: string = 'manual') {
+  if (!sqlContent || typeof sqlContent !== 'string') return;
+  try {
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    const safeReason = String(reason || 'manual').replace(/[^a-zA-Z0-9_-]/g, '');
+    const filename = `arka_pg_autobackup_${stamp}_${safeReason}.sql`;
+
+    const backupDir = path.join(dataDir, 'backups');
+    if (!fs.existsSync(backupDir)) fs.mkdirSync(backupDir, { recursive: true });
+    fs.writeFileSync(path.join(backupDir, filename), sqlContent, 'utf8');
+    fs.writeFileSync(path.join(dataDir, 'latest_pg_backup.sql'), sqlContent, 'utf8');
+
+    const userHome = os.homedir();
+    const docsDir =
+      process.platform === 'win32'
+        ? process.env.USERPROFILE
+          ? path.join(process.env.USERPROFILE, 'Documents', 'Arka_POS_Backups')
+          : path.join(userHome, 'Documents', 'Arka_POS_Backups')
+        : path.join(userHome, 'Arka_POS_Backups');
+
+    try {
+      if (!fs.existsSync(docsDir)) fs.mkdirSync(docsDir, { recursive: true });
+      if (fs.existsSync(docsDir)) {
+        fs.writeFileSync(path.join(docsDir, filename), sqlContent, 'utf8');
+        const files = fs
+          .readdirSync(docsDir)
+          .filter((f) => f.startsWith('arka_pg_autobackup_') && f.endsWith('.sql'))
+          .sort();
+        for (let i = 0; i < files.length - 30; i++) {
+          try {
+            fs.unlinkSync(path.join(docsDir, files[i]));
+          } catch {}
+        }
+      }
+    } catch {}
+
+    const localFiles = fs
+      .readdirSync(backupDir)
+      .filter((f) => f.startsWith('arka_pg_autobackup_') && f.endsWith('.sql'))
+      .sort();
+    for (let i = 0; i < localFiles.length - 30; i++) {
+      try {
+        fs.unlinkSync(path.join(backupDir, localFiles[i]));
+      } catch {}
+    }
+  } catch (err: any) {
+    console.warn('PostgreSQL archival backup notice:', err?.message);
+  }
+}
+
+function readAutoBackupLastSentMs(dataDir: string): number {
+  try {
+    const file = path.join(dataDir, 'auto_backup_state.json');
+    if (fs.existsSync(file)) {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const ms = Number(parsed?.lastSentMs) || 0;
+      return Number.isFinite(ms) ? ms : 0;
+    }
+  } catch {}
+  return 0;
+}
+
+function writeAutoBackupLastSentMs(dataDir: string, ms: number) {
+  try {
+    if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(path.join(dataDir, 'auto_backup_state.json'), JSON.stringify({ lastSentMs: ms }), 'utf8');
+  } catch {}
+}
+
+/**
+ * Autonomous server-side PostgreSQL auto-backup runner (hourly/interval archive + Bale/Telegram bot delivery).
+ * Reads settings and all tables 100% directly from PostgreSQL and prevents duplicate sends across tabs.
+ */
+async function runScheduledPostgresAutoBackup(
+  dataDir: string,
+  forceIntervalBypass: boolean = false
+): Promise<{ executed: boolean; reason?: string; messages?: string[] }> {
+  if (isAutoBackupRunning) {
+    return { executed: false, reason: 'already_running' };
+  }
+  isAutoBackupRunning = true;
+  try {
+    const bundle = await exportPostgresSqlDumpFromPg();
+    const s = Array.isArray(bundle.data?.settings) ? bundle.data.settings[0] : null;
+    if (!s || !s.autoBackupEnabled) {
+      return { executed: false, reason: 'disabled' };
+    }
+
+    const intervalHours = Math.max(1, Number(s.autoBackupIntervalHours) || 1);
+    const intervalMs = intervalHours * 3600 * 1000;
+    const nowMs = Date.now();
+    const lastSentMs = readAutoBackupLastSentMs(dataDir);
+
+    if (!forceIntervalBypass && lastSentMs > 0 && nowMs - lastSentMs < intervalMs - 15_000) {
+      return { executed: false, reason: 'interval_not_elapsed' };
+    }
+
+    // Reserve timestamp before outbound bot calls to avoid duplicate triggers across tabs
+    writeAutoBackupLastSentMs(dataDir, nowMs);
+    writeServerSidePostgresBackup(dataDir, bundle.sql, 'auto_interval');
+
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const now = new Date();
+    const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}`;
+    const fileName = `arka_pg_backup_${stamp}.sql`;
+    const caption = buildPostgresBotCaption(
+      s.restaurantName || 'آرکا',
+      bundle.counts,
+      bundle.rev,
+      `ارسال خودکار PostgreSQL (${intervalHours} ساعته)`
+    );
+
+    const results: string[] = [];
+    const hasBale = Boolean(s.baleBotToken?.trim() && s.baleChatId?.trim());
+    const hasTelegram = Boolean(s.telegramBotToken?.trim() && s.telegramChatId?.trim());
+
+    if (hasBale) {
+      const r = await sendBotMessageNode(
+        s.baleBotToken.trim(),
+        s.baleChatId.trim(),
+        caption,
+        fileName,
+        bundle.sql,
+        'bale',
+        'application/sql; charset=utf-8'
+      );
+      results.push(r.ok ? '✅ بکاپ PostgreSQL به بله ارسال شد' : `⚠️ بله: ${r.error}`);
+    }
+
+    if (hasTelegram) {
+      const r = await sendBotMessageNode(
+        s.telegramBotToken.trim(),
+        s.telegramChatId.trim(),
+        caption,
+        fileName,
+        bundle.sql,
+        'telegram',
+        'application/sql; charset=utf-8'
+      );
+      results.push(r.ok ? '✅ بکاپ PostgreSQL به تلگرام ارسال شد' : `⚠️ تلگرام: ${r.error}`);
+    }
+
+    if (!hasBale && !hasTelegram) {
+      results.push('💾 بکاپ خودکار PostgreSQL روی سرور ذخیره شد.');
+    }
+
+    await updateAutoBackupStatusInPg(results.join(' | '), now.toLocaleString('fa-IR'));
+    return { executed: true, messages: results };
+  } catch (err: any) {
+    console.warn('Scheduled PostgreSQL auto-backup error:', err?.message);
+    return { executed: false, reason: err?.message || 'error' };
+  } finally {
+    isAutoBackupRunning = false;
+  }
+}
+
+function isAllowedOrigin(origin: string, reqHost?: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    if (reqHost && parsed.host === reqHost) return true;
+    const h = parsed.hostname;
+    if (
+      h === 'localhost' ||
+      h === '127.0.0.1' ||
+      h.endsWith('.run.app') ||
+      /^192\.168\.\d{1,3}\.\d{1,3}$/.test(h) ||
+      /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(h)
+    ) {
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+async function startServer() {
+  const app = express();
+  const dataDir = path.resolve(__dirname, 'data');
+
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    const reqHost = req.headers['x-forwarded-host']?.toString() || req.headers.host;
+    if (origin && isAllowedOrigin(origin, reqHost)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, PUT, DELETE');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Accept, Authorization, X-Requested-With, Access-Control-Request-Private-Network'
+    );
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
+  app.use(express.json({ limit: '50mb' }));
+
+  app.get('/registerSW.js', (_req, res) => {
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.send('// No-op\n');
+  });
+  app.get('/sw.js', (_req, res) => {
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.send('// No-op\n');
+  });
+  app.get('/dev-sw.js', (_req, res) => {
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.send('// No-op\n');
+  });
+
+  const toStaffSessionUser = (u: typeof appUsers.$inferSelect): StaffSessionUser => ({
+    userId: u.id,
+    username: u.username,
+    fullName: u.fullName,
+    roleLabel: u.roleLabel,
+    isAdmin: Boolean(u.isAdmin),
+    permissions: Array.isArray(u.permissions) ? u.permissions.map(String) : [],
+  });
+
+  // Classic Staff & Terminal Session Authentication (Zero Google Sign-In)
+  app.get('/api/auth/bootstrap', async (_req, res) => {
+    try {
+      const [settingsRows, userRows] = await Promise.all([
+        db.select().from(settings).orderBy(asc(settings.id)),
+        db.select().from(appUsers).where(eq(appUsers.isActive, true)).orderBy(asc(appUsers.id)),
+      ]);
+      const s = settingsRows[0];
+      res.setHeader('Cache-Control', 'no-cache, no-store');
+      res.json({
+        ok: true,
+        restaurantName: s?.restaurantName || 'سیستم رستورانی و حسابداری آرکا',
+        requireLoginOnStart: Boolean(s?.requireLoginOnStart),
+        users: userRows.map((u) => ({
+          id: u.id,
+          username: u.username,
+          fullName: u.fullName,
+          roleLabel: u.roleLabel,
+          isAdmin: Boolean(u.isAdmin),
+        })),
+      });
+    } catch (error) {
+      console.error('Error in GET /api/auth/bootstrap:', error);
+      res.status(500).json({ ok: false, error: 'خطا در بررسی وضعیت ورود سیستم.' });
+    }
+  });
+
+  app.post('/api/auth/terminal-session', async (_req, res) => {
+    try {
+      const [settingsRows, userRows] = await Promise.all([
+        db.select().from(settings).orderBy(asc(settings.id)),
+        db.select().from(appUsers).where(eq(appUsers.isActive, true)).orderBy(asc(appUsers.id)),
+      ]);
+      const s = settingsRows[0];
+      const requirePin = Boolean(s?.requireLoginOnStart) && userRows.length > 0;
+      if (requirePin) {
+        res.status(401).json({ ok: false, requirePin: true, error: 'احراز هویت با پین پرسنل فعال است.' });
+        return;
+      }
+
+      const primaryUser = userRows.find((u) => u.isAdmin) || userRows[0];
+      const sessionUser: StaffSessionUser = primaryUser
+        ? toStaffSessionUser(primaryUser)
+        : {
+            userId: 0,
+            username: 'admin',
+            fullName: 'مدیر سیستم',
+            roleLabel: 'مدیر کل',
+            isAdmin: true,
+            permissions: [],
+          };
+
+      const token = signSessionToken(sessionUser);
+      res.setHeader('Cache-Control', 'no-cache, no-store');
+      res.json({
+        ok: true,
+        token,
+        user: {
+          id: sessionUser.userId,
+          username: sessionUser.username,
+          fullName: sessionUser.fullName,
+          roleLabel: sessionUser.roleLabel,
+          isAdmin: sessionUser.isAdmin,
+          permissions: sessionUser.permissions,
+        },
+      });
+    } catch (error) {
+      console.error('Error in POST /api/auth/terminal-session:', error);
+      res.status(500).json({ ok: false, error: 'خطا در راه‌اندازی نشست ترمینال.' });
+    }
+  });
+
+  app.post('/api/auth/pin-login', async (req, res) => {
+    try {
+      const { userId, username, pin } = req.body || {};
+      const activeRows = await db
+        .select()
+        .from(appUsers)
+        .where(eq(appUsers.isActive, true))
+        .orderBy(asc(appUsers.id));
+
+      if (activeRows.length === 0) {
+        res.status(404).json({ ok: false, error: 'هیچ کاربر فعالی در سیستم تعریف نشده است.' });
+        return;
+      }
+
+      let targetUser =
+        userId !== undefined && userId !== null
+          ? activeRows.find((u) => u.id === Number(userId))
+          : undefined;
+      if (!targetUser && username) {
+        const cleanUname = String(username).trim().toLowerCase();
+        targetUser = activeRows.find((u) => (u.username || '').trim().toLowerCase() === cleanUname);
+      }
+      if (!targetUser) {
+        res.status(401).json({ ok: false, error: 'کاربر انتخاب شده معتبر نیست.' });
+        return;
+      }
+
+      const rawPinStr = pin === undefined || pin === null ? '' : String(pin);
+      const expectedRaw = (targetUser.pin || '').trim();
+      let isPinValid = false;
+
+      if (expectedRaw) {
+        isPinValid = verifyNormalizedPin(expectedRaw, rawPinStr);
+      } else if (targetUser.isAdmin && targetUser.username.trim().toLowerCase() === 'admin') {
+        isPinValid = verifyNormalizedPin('1234', rawPinStr);
+      }
+
+      if (!isPinValid) {
+        res.status(401).json({
+          ok: false,
+          error: 'رمز عبور / کد پین وارد شده صحیح نیست. لطفاً دوباره وارد کنید.',
+        });
+        return;
+      }
+
+      const sessionUser = toStaffSessionUser(targetUser);
+      const token = signSessionToken(sessionUser);
+      res.setHeader('Cache-Control', 'no-cache, no-store');
+      res.json({
+        ok: true,
+        token,
+        user: {
+          id: targetUser.id,
+          username: targetUser.username,
+          fullName: targetUser.fullName,
+          roleLabel: targetUser.roleLabel,
+          isAdmin: Boolean(targetUser.isAdmin),
+          permissions: sessionUser.permissions,
+        },
+      });
+    } catch (error) {
+      console.error('Error in POST /api/auth/pin-login:', error);
+      res.status(500).json({ ok: false, error: 'خطا در بررسی رمز عبور پرسنل.' });
+    }
+  });
+
+  // PostgreSQL-backed Database & Sync APIs (Authenticated)
+  app.get('/api/db/version', requireAuth, async (_req: AuthRequest, res) => {
+    try {
+      const meta = await getDbMeta();
+      res.setHeader('Cache-Control', 'no-cache, no-store');
+      res.json({
+        ok: true,
+        rev: meta.rev,
+        lastRawResetRev: meta.lastRawResetRev,
+        lastModified: meta.updatedAt?.toISOString() || new Date().toISOString(),
+        serverTimeMs: Date.now(),
+      });
+    } catch (error) {
+      console.error('Error in GET /api/db/version:', error);
+      res.status(500).json({ ok: false, error: 'خطا در بررسی نسخه پایگاه داده.' });
+    }
+  });
+
+  app.get('/api/db/state', requireAuth, async (_req: AuthRequest, res) => {
+    try {
+      const exported = await exportFullDatabaseFromPg();
+      res.setHeader('Cache-Control', 'no-cache, no-store');
+      res.json({
+        ok: true,
+        rev: exported.meta.rev,
+        serverTimeMs: Date.now(),
+        data: exported.data,
+      });
+    } catch (error) {
+      console.error('Error in GET /api/db/state:', error);
+      res.status(500).json({ ok: false, error: 'خطا در دریافت اطلاعات از سرور.' });
+    }
+  });
+
+  app.get('/api/db/export', requireAuth, async (_req: AuthRequest, res) => {
+    try {
+      const exported = await exportFullDatabaseFromPg();
+      res.setHeader('Cache-Control', 'no-cache, no-store');
+      res.json({
+        ok: true,
+        engine: 'postgresql',
+        rev: exported.meta.rev,
+        serverTimeMs: Date.now(),
+        data: exported.data,
+      });
+    } catch (error) {
+      console.error('Error in GET /api/db/export:', error);
+      res.status(500).json({ ok: false, error: 'خطا در خروجی گرفتن از فایل پشتیبان.' });
+    }
+  });
+
+  // Authoritative PostgreSQL SQL Dump Export (.sql) directly from Cloud SQL PostgreSQL
+  app.get('/api/db/export-sql', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const bundle = await exportPostgresSqlDumpFromPg();
+      writeServerSidePostgresBackup(dataDir, bundle.sql, 'manual_export');
+
+      res.setHeader('Cache-Control', 'no-cache, no-store');
+      if (req.query.download === '1') {
+        const stamp = new Date().toISOString().split('T')[0];
+        res.setHeader('Content-Type', 'application/sql; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="arka_postgres_backup_${stamp}.sql"`);
+        res.send(bundle.sql);
+        return;
+      }
+
+      res.json({
+        ok: true,
+        engine: 'postgresql',
+        rev: bundle.rev,
+        counts: bundle.counts,
+        sql: bundle.sql,
+        serverTimeMs: Date.now(),
+      });
+    } catch (error) {
+      console.error('Error in GET /api/db/export-sql:', error);
+      res.status(500).json({ ok: false, error: 'خطا در تهیه خروجی SQL از پایگاه داده PostgreSQL.' });
+    }
+  });
+
+  // Safe Allowlisted PostgreSQL SQL Backup Restore (.sql)
+  app.post('/api/db/restore-sql', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      if (!req.user?.isAdmin && !req.user?.permissions?.includes('settings')) {
+        res.status(403).json({ ok: false, error: 'فقط مدیر سیستم مجاز به بازیابی فایل پشتیبان است.' });
+        return;
+      }
+      const sqlContent = req.body?.sqlContent;
+      if (typeof sqlContent !== 'string' || !sqlContent.trim()) {
+        res.status(400).json({ ok: false, error: 'محتوای فایل پشتیبان SQL خالی است.' });
+        return;
+      }
+
+      // 1. Parse and validate all INSERT rows safely in TypeScript BEFORE touching PostgreSQL
+      const parsedData = parsePostgresSqlDumpToDataObject(sqlContent);
+
+      // 2. Archive current PostgreSQL state before replacing
+      try {
+        const currentBundle = await exportPostgresSqlDumpFromPg();
+        writeServerSidePostgresBackup(dataDir, currentBundle.sql, 'pre_restore_safety');
+      } catch {}
+
+      // 3. Atomically restore into PostgreSQL via parameterized Drizzle transaction
+      const result = await rawResetDatabaseInPg(parsedData, { explicitFactoryReset: false });
+      const postBundle = await exportPostgresSqlDumpFromPg();
+      writeServerSidePostgresBackup(dataDir, postBundle.sql, 'post_sql_restore');
+
+      res.json({
+        ok: true,
+        rev: result.rev,
+        counts: postBundle.counts,
+        serverTimeMs: Date.now(),
+      });
+    } catch (error: any) {
+      console.error('Error in POST /api/db/restore-sql:', error);
+      res.status(400).json({
+        ok: false,
+        error: error?.message || 'خطا در بازیابی فایل پشتیبان PostgreSQL.',
+      });
+    }
+  });
+
+  app.post('/api/db/sync', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const payload = req.body || {};
+      if (!payload.data || typeof payload.data !== 'object') {
+        res.status(400).json({ ok: false, error: 'ساختار داده‌های ارسالی معتبر نیست.' });
+        return;
+      }
+      const clientRev = Number(payload.clientRevision) || 0;
+      const result = await syncDatabaseIntoPg(payload.data, clientRev);
+
+      if (result.conflict) {
+        res.status(409).json({
+          ok: false,
+          isOutdated: true,
+          rev: result.rev,
+          serverTimeMs: Date.now(),
+          error:
+            result.reason === 'EMPTY_CLIENT'
+              ? 'دیتابیس سرور دارای اطلاعات است و کلاینت خالی مجاز به پاک کردن آن نیست.'
+              : 'اطلاعات این کلاینت قدیمی است و سرور بروزرسانی شده است.',
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        rev: result.rev,
+        serverTimeMs: Date.now(),
+        merged: true,
+        data: result.data,
+      });
+    } catch (error) {
+      console.error('Error in POST /api/db/sync:', error);
+      res.status(500).json({ ok: false, error: 'خطا در همگام‌سازی با پایگاه داده مرکزی.' });
+    }
+  });
+
+  app.post('/api/db/raw-reset', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      if (!req.user?.isAdmin && !req.user?.permissions?.includes('settings')) {
+        res.status(403).json({ ok: false, error: 'فقط مدیر سیستم مجاز به بازنشانی پایگاه داده است.' });
+        return;
+      }
+      const payload = req.body || {};
+      if (!payload.data || typeof payload.data !== 'object') {
+        res.status(400).json({ ok: false, error: 'ساختار داده بازیابی نامعتبر است.' });
+        return;
+      }
+
+      // Always create a safety PostgreSQL .sql snapshot before wiping/restoring
+      try {
+        const preBundle = await exportPostgresSqlDumpFromPg();
+        writeServerSidePostgresBackup(dataDir, preBundle.sql, 'pre_reset_safety');
+      } catch {}
+
+      const result = await rawResetDatabaseInPg(payload.data, {
+        explicitFactoryReset: Boolean(payload.explicitFactoryReset),
+      });
+      const postBundle = await exportPostgresSqlDumpFromPg();
+      writeServerSidePostgresBackup(dataDir, postBundle.sql, 'restore');
+      res.json({
+        ok: true,
+        rev: result.rev,
+        serverTimeMs: Date.now(),
+      });
+    } catch (error: any) {
+      console.error('Error in POST /api/db/raw-reset:', error);
+      res.status(400).json({ ok: false, error: error?.message || 'خطا در بازنشانی پایگاه داده.' });
+    }
+  });
+
+  app.post('/api/db/backup-on-close', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const reason = String(req.body?.reason || 'close');
+      const bundle = await exportPostgresSqlDumpFromPg();
+      writeServerSidePostgresBackup(dataDir, bundle.sql, reason);
+      res.json({ ok: true, saved: true, engine: 'postgresql', rev: bundle.rev });
+    } catch (error) {
+      console.error('Error in POST /api/db/backup-on-close:', error);
+      res.status(500).json({ ok: false, error: 'خطا در ذخیره فایل پشتیبان PostgreSQL.' });
+    }
+  });
+
+  app.post('/api/sync-backup', requireAuth, async (_req: AuthRequest, res) => {
+    try {
+      const bundle = await exportPostgresSqlDumpFromPg();
+      writeServerSidePostgresBackup(dataDir, bundle.sql, 'sync');
+      res.json({ ok: true, engine: 'postgresql', rev: bundle.rev });
+    } catch (error) {
+      console.error('Error in POST /api/sync-backup:', error);
+      res.status(500).json({ ok: false, error: 'خطا در بروزرسانی نسخه پشتیبان PostgreSQL.' });
+    }
+  });
+
+  app.post('/api/backup/run-auto', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const out = await runScheduledPostgresAutoBackup(dataDir, Boolean(req.body?.force));
+      res.json({ ok: true, ...out });
+    } catch (error) {
+      console.error('Error in POST /api/backup/run-auto:', error);
+      res.status(500).json({ ok: false, error: 'خطا در اجرای بکاپ خودکار PostgreSQL.' });
+    }
+  });
+
+  app.post('/api/send-bot-backup', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const { token, chatId, platform, triggerLabel } = req.body || {};
+      const cleanToken = String(token || '').trim();
+      const cleanChatId = String(chatId || '').trim();
+      const safePlatform = platform === 'bale' ? 'bale' : 'telegram';
+
+      if (!cleanToken || !cleanChatId) {
+        res.status(400).json({ ok: false, error: 'توکن یا شناسه چت ارسال نشده است.' });
+        return;
+      }
+
+      // Always export 100% authoritative PostgreSQL SQL backup directly from PostgreSQL
+      const bundle = await exportPostgresSqlDumpFromPg();
+      writeServerSidePostgresBackup(dataDir, bundle.sql, `bot_${safePlatform}`);
+
+      const s = Array.isArray(bundle.data?.settings) ? bundle.data.settings[0] : null;
+      const caption = buildPostgresBotCaption(
+        String(s?.restaurantName || 'آرکا'),
+        bundle.counts,
+        bundle.rev,
+        String(triggerLabel || 'ارسال بکاپ از پایگاه داده PostgreSQL')
+      );
+
+      const pad = (n: number) => String(n).padStart(2, '0');
+      const now = new Date();
+      const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}`;
+      const sqlFileName = `arka_pg_backup_${stamp}.sql`;
+
+      const result = await sendBotMessageNode(
+        cleanToken,
+        cleanChatId,
+        caption,
+        sqlFileName,
+        bundle.sql,
+        safePlatform,
+        'application/sql; charset=utf-8'
+      );
+
+      if (result.ok) {
+        writeAutoBackupLastSentMs(dataDir, Date.now());
+        const statusMsg = `✅ بکاپ PostgreSQL (${bundle.counts.orders} فاکتور) به ${safePlatform === 'bale' ? 'بله' : 'تلگرام'} ارسال شد.`;
+        await updateAutoBackupStatusInPg(statusMsg, now.toLocaleString('fa-IR'));
+      }
+
+      res.json({
+        ...result,
+        engine: 'postgresql',
+        counts: bundle.counts,
+        rev: bundle.rev,
+      });
+    } catch (error) {
+      console.error('Error in POST /api/send-bot-backup:', error);
+      res.status(500).json({ ok: false, error: 'خطا در ارسال فایل پشتیبان PostgreSQL به پیام‌رسان.' });
+    }
+  });
+
+  app.get('/api/network/info', requireAuth, async (_req: AuthRequest, res) => {
+    try {
+      const meta = await getDbMeta();
+      const interfaces = os.networkInterfaces();
+      const ips: string[] = [];
+      for (const name of Object.keys(interfaces)) {
+        const ifaceList = interfaces[name];
+        if (!ifaceList) continue;
+        for (const iface of ifaceList) {
+          if (iface.family === 'IPv4' && !iface.internal) {
+            ips.push(iface.address);
+          }
+        }
+      }
+      const port = Number(process.env.PORT) || 3000;
+      res.setHeader('Cache-Control', 'no-cache, no-store');
+      res.json({
+        ok: true,
+        hostname: os.hostname(),
+        platform: os.platform(),
+        isLinuxServer: os.platform() === 'linux',
+        port,
+        localIps: ips,
+        primaryUrl: ips.length > 0 ? `http://${ips[0]}:${port}` : `http://localhost:${port}`,
+        serverTime: new Date().toISOString(),
+        serverTimeMs: Date.now(),
+        rev: meta.rev,
+      });
+    } catch (error) {
+      console.error('Error in GET /api/network/info:', error);
+      res.status(500).json({ ok: false, error: 'خطا در دریافت اطلاعات شبکه.' });
+    }
+  });
+
+  app.get('/api/license/status', requireAuth, async (_req: AuthRequest, res) => {
+    try {
+      const record = getOrCreateServerLicense(dataDir);
+      if (!record.isActivated) {
+        const exported = await exportFullDatabaseFromPg();
+        const firstSetting = Array.isArray(exported.data?.settings) ? exported.data.settings[0] : null;
+        const cli = firstSetting?.centralLicenseInfo as any;
+        if (cli?.isActivated && cli?.licenseKey && cli?.systemCode) {
+          const check = isKeyValidForCodeNode(cli.licenseKey, cli.systemCode);
+          if (check.valid) {
+            record.systemCode = cli.systemCode;
+            record.licenseKey = cli.licenseKey;
+            record.activatedAt = cli.activatedAt || new Date().toISOString();
+            record.isActivated = true;
+            record.isEmergencyOverride = check.isEmergency;
+          }
+        }
+      }
+      res.setHeader('Cache-Control', 'no-cache, no-store');
+      res.json({
+        ok: true,
+        isActivated: Boolean(record.isActivated),
+        systemCode: record.systemCode,
+        licenseKey: record.isActivated ? record.licenseKey : undefined,
+        activatedAt: record.activatedAt || undefined,
+        isEmergencyOverride: Boolean(record.isEmergencyOverride),
+        serverHostname: os.hostname(),
+      });
+    } catch (error) {
+      console.error('Error in GET /api/license/status:', error);
+      res.status(500).json({ ok: false, error: 'خطا در بررسی وضعیت لایسنس.' });
+    }
+  });
+
+  app.post('/api/license/activate', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      if (!req.user?.isAdmin && !req.user?.permissions?.includes('settings')) {
+        res.status(403).json({ ok: false, message: 'فقط مدیر سیستم مجاز به فعال‌سازی لایسنس است.' });
+        return;
+      }
+      const payload = req.body || {};
+      const userKey = String(payload.licenseKey || '').trim().toUpperCase();
+      const clientSystemCode = String(payload.clientSystemCode || '').trim().toUpperCase();
+      const record = getOrCreateServerLicense(dataDir);
+
+      let targetCode = record.systemCode;
+      let check = isKeyValidForCodeNode(userKey, record.systemCode);
+
+      if (!check.valid && clientSystemCode) {
+        const clientCheck = isKeyValidForCodeNode(userKey, clientSystemCode);
+        if (clientCheck.valid) {
+          check = clientCheck;
+          targetCode = clientSystemCode;
+        }
+      }
+
+      if (!check.valid) {
+        res.status(400).json({ ok: false, message: 'کد فعال‌سازی وارد شده معتبر نمی‌باشد.' });
+        return;
+      }
+
+      const updatedRecord = {
+        systemCode: targetCode,
+        licenseKey: userKey,
+        activatedAt: new Date().toISOString(),
+        isActivated: true,
+        isEmergencyOverride: check.isEmergency,
+      };
+
+      try {
+        if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
+        fs.writeFileSync(path.join(dataDir, 'server_license.json'), JSON.stringify(updatedRecord, null, 2), 'utf8');
+      } catch {}
+
+      await updateServerLicenseInSettings(updatedRecord);
+
+      res.json({
+        ok: true,
+        ...updatedRecord,
+        message: 'لایسنس روی سرور مرکزی فعال شد.',
+      });
+    } catch (error) {
+      console.error('Error in POST /api/license/activate:', error);
+      res.status(400).json({ ok: false, message: 'خطا در فعال‌سازی لایسنس.' });
+    }
+  });
+
+  // Vite middleware in development, static dist/ serving in production
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const port = Number(process.env.PORT) || 3000;
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`Arka System server listening on port ${port}`);
+  });
+
+  // Autonomous Server-Side PostgreSQL Auto-Backup Loop (every 5 minutes checks PostgreSQL interval)
+  setTimeout(() => {
+    runScheduledPostgresAutoBackup(dataDir, false).catch(() => {});
+  }, 30_000);
+  setInterval(() => {
+    runScheduledPostgresAutoBackup(dataDir, false).catch(() => {});
+  }, 5 * 60 * 1000);
+}
+
+startServer().catch((err) => {
+  console.error('Fatal server startup error:', err);
+  process.exit(1);
+});

@@ -1,0 +1,1432 @@
+import { asc, count, eq, inArray, sql } from 'drizzle-orm';
+import { db } from './index.ts';
+import {
+  accounts,
+  appUsers,
+  bankAccounts,
+  cashClosures,
+  categories,
+  cheques,
+  customers,
+  dbMeta,
+  inventoryTransactions,
+  journalVouchers,
+  kitchenProductions,
+  menuItems,
+  orders,
+  persons,
+  productionRecipes,
+  rawMaterials,
+  settings,
+  syncTombstones,
+} from './schema.ts';
+import { repairExcessZeroInflationOnDataObject } from '../lib/accountingEngine.ts';
+
+const META_KEY = 'primary';
+
+function toDateOrNull(val: any): Date | null {
+  if (!val) return null;
+  if (val instanceof Date) return isNaN(val.getTime()) ? null : val;
+  const d = new Date(val);
+  return isNaN(d.getTime()) ? null : d;
+}
+
+function toDateOrNow(val: any): Date {
+  return toDateOrNull(val) || new Date();
+}
+
+function toIntOrNull(val: any): number | null {
+  if (val === undefined || val === null || val === '') return null;
+  const n = Math.round(Number(val));
+  return Number.isFinite(n) ? n : null;
+}
+
+function toIntZero(val: any): number {
+  const n = Math.round(Number(val));
+  return Number.isFinite(n) ? n : 0;
+}
+
+function toFloatZero(val: any): number {
+  const n = Number(val);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function sanitizePersianText(val: any): string {
+  if (val === undefined || val === null) return '';
+  return String(val)
+    .replace(/امیر\s*حسی\uFFFD+/g, 'امیر حسین')
+    .replace(/مدیر\s*\uFFFD+ل/g, 'مدیر کل')
+    .replace(/ورود\uFFFD+/g, 'ورودی')
+    .replace(/نو\uFFFD+ابه/g, 'نوشابه')
+    .replace(/\uFFFD+/g, '')
+    .trim();
+}
+
+function normalizePinServer(raw: any): string {
+  if (raw === undefined || raw === null) return '';
+  return String(raw)
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[０-９]/g, (d) => String(d.charCodeAt(0) - 0xff10))
+    .trim();
+}
+
+function extractUpdatedAtMs(item: any): number {
+  if (!item || typeof item !== 'object') return 1;
+  const rawMs = Number(item._updatedAtMs ?? item.updatedAtMs);
+  if (Number.isFinite(rawMs) && rawMs > 0) return Math.round(rawMs);
+  for (const field of ['updatedAt', 'createdAt', 'closedAt', 'date', 'issueDate']) {
+    if (item[field]) {
+      const t = new Date(item[field]).getTime();
+      if (Number.isFinite(t) && t > 0) return t;
+    }
+  }
+  return 1;
+}
+
+function getCanonicalKey(tableName: string, item: any): string {
+  if (!item || typeof item !== 'object') return '';
+  switch (tableName) {
+    case 'orders':
+      return String(item.invoiceNumber ?? item.id ?? '');
+    case 'journalVouchers':
+      return String(item.voucherNumber ?? item.id ?? '');
+    case 'customers':
+      return String(item.phone || item.id || '');
+    case 'cashClosures':
+      return String(item.dateLabel || item.closedAt || item.id || '');
+    case 'kitchenProductions':
+      return String(item.batchNumber ?? item.id ?? '');
+    case 'appUsers':
+      return String(item.username || item.id || '').trim().toLowerCase();
+    case 'accounts':
+      return String(item.code || item.id || '').trim();
+    case 'productionRecipes':
+      return String(item.menuItemId ?? item.id ?? '');
+    default:
+      return String(item.id ?? item.name ?? '');
+  }
+}
+
+export async function getDbMeta() {
+  try {
+    const rows = await db.select().from(dbMeta).where(eq(dbMeta.key, META_KEY));
+    if (rows.length > 0) {
+      return {
+        rev: rows[0].rev,
+        lastRawResetRev: rows[0].lastRawResetRev,
+        updatedAt: rows[0].updatedAt,
+      };
+    }
+    const inserted = await db
+      .insert(dbMeta)
+      .values({ key: META_KEY, rev: 1, lastRawResetRev: 0, updatedAt: new Date() })
+      .onConflictDoNothing()
+      .returning();
+    if (inserted.length > 0) {
+      return {
+        rev: inserted[0].rev,
+        lastRawResetRev: inserted[0].lastRawResetRev,
+        updatedAt: inserted[0].updatedAt,
+      };
+    }
+    return { rev: 1, lastRawResetRev: 0, updatedAt: new Date() };
+  } catch (error) {
+    console.error('Database query failed in getDbMeta:', error);
+    throw new Error('Failed to load database revision metadata.', { cause: error });
+  }
+}
+
+export async function exportFullDatabaseFromPg() {
+  try {
+    const [
+      meta,
+      settingsRows,
+      appUsersRows,
+      categoriesRows,
+      menuItemsRows,
+      customersRows,
+      ordersRows,
+      accountsRows,
+      bankAccountsRows,
+      personsRows,
+      vouchersRows,
+      chequesRows,
+      materialsRows,
+      invTxRows,
+      recipesRows,
+      kitchenRows,
+      closuresRows,
+      tombstoneRows,
+    ] = await Promise.all([
+      getDbMeta(),
+      db.select().from(settings).orderBy(asc(settings.id)),
+      db.select().from(appUsers).orderBy(asc(appUsers.id)),
+      db.select().from(categories).orderBy(asc(categories.id)),
+      db.select().from(menuItems).orderBy(asc(menuItems.id)),
+      db.select().from(customers).orderBy(asc(customers.id)),
+      db.select().from(orders).orderBy(asc(orders.invoiceNumber)),
+      db.select().from(accounts).orderBy(asc(accounts.code)),
+      db.select().from(bankAccounts).orderBy(asc(bankAccounts.id)),
+      db.select().from(persons).orderBy(asc(persons.id)),
+      db.select().from(journalVouchers).orderBy(asc(journalVouchers.voucherNumber)),
+      db.select().from(cheques).orderBy(asc(cheques.id)),
+      db.select().from(rawMaterials).orderBy(asc(rawMaterials.id)),
+      db.select().from(inventoryTransactions).orderBy(asc(inventoryTransactions.id)),
+      db.select().from(productionRecipes).orderBy(asc(productionRecipes.id)),
+      db.select().from(kitchenProductions).orderBy(asc(kitchenProductions.id)),
+      db.select().from(cashClosures).orderBy(asc(cashClosures.id)),
+      db.select().from(syncTombstones),
+    ]);
+
+    const deletedRecordsV3: Record<string, Record<string, number>> = {};
+    for (const t of tombstoneRows) {
+      if (!deletedRecordsV3[t.tableName]) deletedRecordsV3[t.tableName] = {};
+      deletedRecordsV3[t.tableName][t.recordKey] = t.deletedAtMs;
+    }
+
+    const data = {
+      version: 8,
+      exportedAt: new Date().toISOString(),
+      categories: categoriesRows.map((c) => ({
+        id: c.id,
+        name: c.name,
+        _isDefaultSeed: c.isDefaultSeed ?? false,
+        updatedAt: c.updatedAt,
+        _updatedAtMs: c.updatedAtMs,
+      })),
+      menuItems: menuItemsRows.map((m) => ({
+        id: m.id,
+        categoryId: m.categoryId,
+        name: m.name,
+        price: m.price,
+        isActive: m.isActive,
+        image: m.image ?? undefined,
+        isQuickBeverage: m.isQuickBeverage ?? false,
+        _isDefaultSeed: m.isDefaultSeed ?? false,
+        updatedAt: m.updatedAt,
+        _updatedAtMs: m.updatedAtMs,
+      })),
+      orders: ordersRows.map((o) => ({
+        id: o.id,
+        invoiceNumber: o.invoiceNumber,
+        createdAt: o.createdAt,
+        customerPhone: o.customerPhone,
+        customerName: o.customerName ?? undefined,
+        customerSubscriptionCode: o.customerSubscriptionCode ?? undefined,
+        customerAddress: o.customerAddress ?? undefined,
+        items: o.items || [],
+        subtotal: o.subtotal,
+        discountType: o.discountType,
+        discountValue: o.discountValue,
+        taxEnabled: o.taxEnabled,
+        taxPercentage: o.taxPercentage,
+        taxAmount: o.taxAmount,
+        total: o.total,
+        status: o.status,
+        invoiceMode: o.invoiceMode ?? 'self_service',
+        selfServiceGuests: o.selfServiceGuests ?? undefined,
+        selfServiceHalfPriceGuests: o.selfServiceHalfPriceGuests ?? undefined,
+        selfServiceUnitPrice: o.selfServiceUnitPrice ?? undefined,
+        selfServiceHalfPriceUnitPrice: o.selfServiceHalfPriceUnitPrice ?? undefined,
+        selfServiceDrinkNote: o.selfServiceDrinkNote ?? undefined,
+        paymentMethod: o.paymentMethod ?? undefined,
+        bankId: o.bankId ?? undefined,
+        bankName: o.bankName ?? undefined,
+        cashAmount: o.cashAmount ?? undefined,
+        cardAmount: o.cardAmount ?? undefined,
+        personId: o.personId ?? undefined,
+        cogsAmount: o.cogsAmount ?? undefined,
+        updatedAt: o.updatedAt,
+        _updatedAtMs: o.updatedAtMs,
+      })),
+      settings: settingsRows.map((s) => ({
+        id: s.id,
+        restaurantName: s.restaurantName,
+        phone: s.phone,
+        address: s.address,
+        website: s.website,
+        instagram: s.instagram,
+        telegram: s.telegram,
+        logoUrl: s.logoUrl,
+        taxEnabled: s.taxEnabled,
+        taxPercentage: s.taxPercentage,
+        requireCustomerPhone: s.requireCustomerPhone,
+        currencyUnit: s.currencyUnit as 'toman' | 'rial',
+        selfServicePricePerPerson: s.selfServicePricePerPerson,
+        selfServiceTitle: s.selfServiceTitle,
+        defaultSodaPrice: s.defaultSodaPrice,
+        defaultDoughPrice: s.defaultDoughPrice,
+        defaultWaterPrice: s.defaultWaterPrice,
+        defaultDelsterPrice: s.defaultDelsterPrice,
+        quickBeverages: s.quickBeverages ?? [],
+        defaultInvoiceMode: s.defaultInvoiceMode as 'self_service' | 'standard',
+        lockSelfServiceMode: s.lockSelfServiceMode,
+        autoPrintReceipt: s.autoPrintReceipt ?? false,
+        printerName: s.printerName ?? undefined,
+        printerPaperWidth: (s.printerPaperWidth as any) ?? undefined,
+        terminalRole: (s.terminalRole as any) ?? undefined,
+        centralServerAddress: s.centralServerAddress ?? undefined,
+        autoBackupEnabled: s.autoBackupEnabled,
+        autoBackupIntervalHours: s.autoBackupIntervalHours,
+        telegramBotToken: s.telegramBotToken,
+        telegramChatId: s.telegramChatId,
+        baleBotToken: s.baleBotToken,
+        baleChatId: s.baleChatId,
+        lastAutoBackupAt: s.lastAutoBackupAt ?? undefined,
+        lastAutoBackupStatus: s.lastAutoBackupStatus ?? undefined,
+        isRawInitialized: s.isRawInitialized,
+        requireLoginOnStart: s.requireLoginOnStart,
+        autoBackupBeforeUpdate: s.autoBackupBeforeUpdate,
+        hideCostPriceFromKitchen: s.hideCostPriceFromKitchen,
+        centralLicenseInfo: s.centralLicenseInfo ?? undefined,
+        _quickBeveragesCurrencySynced: s.quickBeveragesCurrencySynced ?? true,
+        _isDefaultSeed: s.isDefaultSeed ?? false,
+        updatedAt: s.updatedAt,
+        _updatedAtMs: s.updatedAtMs,
+      })),
+      customers: customersRows.map((c) => ({
+        id: c.id,
+        phone: c.phone,
+        name: c.name,
+        subscriptionCode: c.subscriptionCode,
+        address: c.address,
+        createdAt: c.createdAt,
+        updatedAt: c.updatedAt,
+        _updatedAtMs: c.updatedAtMs,
+      })),
+      accounts: accountsRows.map((a) => ({
+        id: a.id,
+        code: a.code,
+        name: a.name,
+        type: a.type,
+        isSystem: a.isSystem,
+        description: a.description ?? undefined,
+        _isDefaultSeed: a.isDefaultSeed ?? false,
+        updatedAt: a.updatedAt,
+        _updatedAtMs: a.updatedAtMs,
+      })),
+      bankAccounts: bankAccountsRows.map((b) => ({
+        id: b.id,
+        bankName: b.bankName,
+        accountNumber: b.accountNumber,
+        cardNumber: b.cardNumber,
+        iban: b.iban ?? undefined,
+        posTerminalId: b.posTerminalId ?? undefined,
+        hasPos: b.hasPos ?? true,
+        hasChequeBook: b.hasChequeBook ?? false,
+        chequeBookSeries: b.chequeBookSeries ?? undefined,
+        chequeBookPages: b.chequeBookPages ?? 50,
+        initialBalance: b.initialBalance,
+        currentBalance: b.currentBalance,
+        isDefaultPos: b.isDefaultPos,
+        isActive: b.isActive,
+        updatedAt: b.updatedAt,
+        _updatedAtMs: b.updatedAtMs,
+      })),
+      persons: personsRows.map((p) => ({
+        id: p.id,
+        name: p.name,
+        role: p.role,
+        phone: p.phone,
+        code: p.code ?? undefined,
+        address: p.address ?? undefined,
+        description: p.description ?? undefined,
+        initialBalance: p.initialBalance ?? 0,
+        monthlySalary: p.monthlySalary ?? 0,
+        employmentStartDate: p.employmentStartDate ?? undefined,
+        accrueCurrentMonthImmediately: p.accrueCurrentMonthImmediately ?? true,
+        createdAt: p.createdAt,
+        updatedAt: p.updatedAt,
+        _updatedAtMs: p.updatedAtMs,
+      })),
+      journalVouchers: vouchersRows.map((v) => ({
+        id: v.id,
+        voucherNumber: v.voucherNumber,
+        date: v.date,
+        description: v.description,
+        type: v.type,
+        referenceId: v.referenceId ?? undefined,
+        salaryPeriodKey: v.salaryPeriodKey ?? undefined,
+        bankId: v.bankId ?? undefined,
+        bankName: v.bankName ?? undefined,
+        lines: v.lines || [],
+        totalAmount: v.totalAmount,
+        updatedAt: v.updatedAt,
+        _updatedAtMs: v.updatedAtMs,
+      })),
+      cheques: chequesRows.map((ch) => ({
+        id: ch.id,
+        chequeNumber: ch.chequeNumber,
+        type: ch.type,
+        amount: ch.amount,
+        issueDate: ch.issueDate,
+        dueDate: ch.dueDate,
+        bankId: ch.bankId ?? undefined,
+        bankName: ch.bankName,
+        personId: ch.personId ?? undefined,
+        personName: ch.personName,
+        description: ch.description,
+        status: ch.status,
+        clearedAt: ch.clearedAt ?? undefined,
+        updatedAt: ch.updatedAt,
+        _updatedAtMs: ch.updatedAtMs,
+      })),
+      rawMaterials: materialsRows.map((m) => ({
+        id: m.id,
+        name: m.name,
+        unit: m.unit,
+        unitsPerPackage: m.unitsPerPackage ?? undefined,
+        currentQty: m.currentQty,
+        minQty: m.minQty,
+        avgCost: m.avgCost,
+        lastPurchasePrice: m.lastPurchasePrice,
+        updatedAt: m.updatedAt,
+        _updatedAtMs: m.updatedAtMs,
+      })),
+      inventoryTransactions: invTxRows.map((tx) => ({
+        id: tx.id,
+        materialId: tx.materialId,
+        materialName: tx.materialName,
+        unit: tx.unit,
+        date: tx.date,
+        type: tx.type,
+        quantity: tx.quantity,
+        unitPrice: tx.unitPrice,
+        totalPrice: tx.totalPrice,
+        balanceQtyAfter: tx.balanceQtyAfter,
+        balanceValueAfter: tx.balanceValueAfter,
+        personId: tx.personId ?? undefined,
+        personName: tx.personName ?? undefined,
+        paymentMethod: tx.paymentMethod ?? undefined,
+        bankName: tx.bankName ?? undefined,
+        description: tx.description,
+        updatedAt: tx.updatedAt,
+        _updatedAtMs: tx.updatedAtMs,
+      })),
+      productionRecipes: recipesRows.map((r) => ({
+        id: r.id,
+        menuItemId: r.menuItemId,
+        menuItemName: r.menuItemName,
+        ingredients: r.ingredients || [],
+        laborCost: r.laborCost,
+        overheadCost: r.overheadCost,
+        packagingCost: r.packagingCost,
+        notes: r.notes ?? undefined,
+        updatedAt: r.updatedAt,
+        _updatedAtMs: r.updatedAtMs,
+      })),
+      kitchenProductions: kitchenRows.map((kp) => ({
+        id: kp.id,
+        batchNumber: kp.batchNumber,
+        createdAt: kp.createdAt,
+        shiftLabel: kp.shiftLabel,
+        chefName: kp.chefName,
+        items: kp.items || [],
+        materialConsumptions: kp.materialConsumptions || [],
+        totalPortions: kp.totalPortions,
+        totalMaterialsCost: kp.totalMaterialsCost,
+        totalLaborAndOverheadCost: kp.totalLaborAndOverheadCost,
+        totalBatchCost: kp.totalBatchCost,
+        notes: kp.notes ?? undefined,
+        updatedAt: kp.updatedAt,
+        _updatedAtMs: kp.updatedAtMs,
+      })),
+      cashClosures: closuresRows.map((cc) => ({
+        id: cc.id,
+        closedAt: cc.closedAt,
+        dateLabel: cc.dateLabel,
+        cashierName: cc.cashierName,
+        totalSales: cc.totalSales,
+        orderCount: cc.orderCount,
+        selfServiceCount: cc.selfServiceCount,
+        expectedCash: cc.expectedCash,
+        actualCash: cc.actualCash,
+        cashDiscrepancy: cc.cashDiscrepancy,
+        totalCard: cc.totalCard,
+        totalCredit: cc.totalCredit,
+        bankBreakdown: cc.bankBreakdown || [],
+        notes: cc.notes ?? undefined,
+        updatedAt: cc.updatedAt,
+        _updatedAtMs: cc.updatedAtMs,
+      })),
+      appUsers: appUsersRows.map((u) => ({
+        id: u.id,
+        username: u.username,
+        fullName: u.fullName,
+        pin: u.pin,
+        roleLabel: u.roleLabel,
+        isAdmin: u.isAdmin,
+        permissions: u.permissions || [],
+        isActive: u.isActive,
+        _isDefaultSeed: u.isDefaultSeed ?? false,
+        createdAt: u.createdAt,
+        updatedAt: u.updatedAt,
+        _updatedAtMs: u.updatedAtMs,
+      })),
+      deletedRecordsV3,
+    };
+
+    return { meta, data };
+  } catch (error) {
+    console.error('Database query failed in exportFullDatabaseFromPg:', error);
+    throw new Error('Failed to export database from PostgreSQL.', { cause: error });
+  }
+}
+
+export async function hasAnyBusinessDataInPg(): Promise<boolean> {
+  try {
+    const [orderRes, settingsRes, usersRes] = await Promise.all([
+      db.select({ c: count() }).from(orders),
+      db.select({ c: count() }).from(settings),
+      db.select({ c: count() }).from(appUsers),
+    ]);
+    return (orderRes[0]?.c || 0) > 0 || (settingsRes[0]?.c || 0) > 0 || (usersRes[0]?.c || 0) > 0;
+  } catch (error) {
+    console.error('Database query failed in hasAnyBusinessDataInPg:', error);
+    throw new Error('Failed to check database state.', { cause: error });
+  }
+}
+
+async function applySnapshotUpsertInTx(
+  tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+  rawData: any,
+  options: { applyTombstones: boolean }
+) {
+  const data = JSON.parse(JSON.stringify(rawData || {}));
+  repairExcessZeroInflationOnDataObject(data, undefined, Date.now());
+
+  // 1. Sync tombstones & delete explicitly deleted records
+  if (options.applyTombstones) {
+    const delMap: Record<string, Record<string, number>> = {
+      ...(data.deletedRecordsV3 && typeof data.deletedRecordsV3 === 'object' ? data.deletedRecordsV3 : {}),
+    };
+    for (const [tableName, keyMap] of Object.entries(delMap)) {
+      if (!keyMap || typeof keyMap !== 'object') continue;
+      for (const [recordKey, rawTs] of Object.entries(keyMap)) {
+        const ts = toIntZero(rawTs);
+        if (!recordKey || ts <= 0) continue;
+        await tx
+          .insert(syncTombstones)
+          .values({ tableName, recordKey, deletedAtMs: ts })
+          .onConflictDoUpdate({
+            target: [syncTombstones.tableName, syncTombstones.recordKey],
+            set: { deletedAtMs: ts },
+          });
+      }
+    }
+
+    // Apply order & voucher deletions if tombstoned
+    const allTombstones = await tx.select().from(syncTombstones);
+    const delOrderNums = new Set<number>();
+    const delVoucherNums = new Set<number>();
+    for (const tb of allTombstones) {
+      if (tb.tableName === 'orders' && /^\d+$/.test(tb.recordKey)) {
+        delOrderNums.add(Number(tb.recordKey));
+      } else if (tb.tableName === 'journalVouchers' && /^\d+$/.test(tb.recordKey)) {
+        delVoucherNums.add(Number(tb.recordKey));
+      }
+    }
+    if (delOrderNums.size > 0) {
+      const existingOrders = await tx
+        .select({ id: orders.id, invoiceNumber: orders.invoiceNumber, updatedAtMs: orders.updatedAtMs })
+        .from(orders)
+        .where(inArray(orders.invoiceNumber, Array.from(delOrderNums)));
+      for (const eo of existingOrders) {
+        const tb = allTombstones.find(
+          (t) => t.tableName === 'orders' && t.recordKey === String(eo.invoiceNumber)
+        );
+        if (tb && tb.deletedAtMs >= eo.updatedAtMs) {
+          await tx.delete(orders).where(eq(orders.id, eo.id));
+        }
+      }
+    }
+    if (delVoucherNums.size > 0) {
+      const existingVouchers = await tx
+        .select({ id: journalVouchers.id, voucherNumber: journalVouchers.voucherNumber, updatedAtMs: journalVouchers.updatedAtMs })
+        .from(journalVouchers)
+        .where(inArray(journalVouchers.voucherNumber, Array.from(delVoucherNums)));
+      for (const ev of existingVouchers) {
+        const tb = allTombstones.find(
+          (t) => t.tableName === 'journalVouchers' && t.recordKey === String(ev.voucherNumber)
+        );
+        if (tb && tb.deletedAtMs >= ev.updatedAtMs) {
+          await tx.delete(journalVouchers).where(eq(journalVouchers.id, ev.id));
+        }
+      }
+    }
+  }
+
+  // 2. Settings (singleton id=1)
+  if (Array.isArray(data.settings) && data.settings.length > 0) {
+    const s = data.settings[0];
+    const existingSettings = await tx.select().from(settings).where(eq(settings.id, 1));
+    const incMs = extractUpdatedAtMs(s);
+    const exMs = existingSettings[0]?.updatedAtMs || 0;
+    const isIncSeed = Boolean(s._isDefaultSeed) || incMs <= 1000;
+    const isExReal = existingSettings.length > 0 && !existingSettings[0].isDefaultSeed && exMs > 1000;
+
+    if (!isIncSeed || !isExReal) {
+      if (existingSettings.length === 0 || incMs >= exMs) {
+        const ex = existingSettings[0];
+        const values = {
+          id: 1,
+          restaurantName: sanitizePersianText(s.restaurantName) || ex?.restaurantName || '',
+          phone: String(s.phone ?? ex?.phone ?? ''),
+          address: sanitizePersianText(s.address) || ex?.address || '',
+          website: String(s.website ?? ex?.website ?? ''),
+          instagram: String(s.instagram ?? ex?.instagram ?? ''),
+          telegram: String(s.telegram ?? ex?.telegram ?? ''),
+          logoUrl: String(s.logoUrl || ex?.logoUrl || ''),
+          taxEnabled: Boolean(s.taxEnabled ?? ex?.taxEnabled ?? false),
+          taxPercentage: toFloatZero(s.taxPercentage ?? ex?.taxPercentage ?? 9),
+          requireCustomerPhone: Boolean(s.requireCustomerPhone ?? ex?.requireCustomerPhone ?? false),
+          currencyUnit:
+            s.currencyUnit === 'toman' || s.currencyUnit === 'rial'
+              ? s.currencyUnit
+              : ex?.currencyUnit === 'toman'
+              ? 'toman'
+              : 'rial',
+          selfServicePricePerPerson: toIntZero(s.selfServicePricePerPerson ?? ex?.selfServicePricePerPerson),
+          selfServiceTitle: sanitizePersianText(s.selfServiceTitle) || ex?.selfServiceTitle || '',
+          defaultSodaPrice: toIntZero(s.defaultSodaPrice ?? ex?.defaultSodaPrice),
+          defaultDoughPrice: toIntZero(s.defaultDoughPrice ?? ex?.defaultDoughPrice),
+          defaultWaterPrice: toIntZero(s.defaultWaterPrice ?? ex?.defaultWaterPrice),
+          defaultDelsterPrice: toIntZero(s.defaultDelsterPrice ?? ex?.defaultDelsterPrice),
+          quickBeverages: Array.isArray(s.quickBeverages) ? s.quickBeverages : ex?.quickBeverages ?? [],
+          defaultInvoiceMode: String(s.defaultInvoiceMode || ex?.defaultInvoiceMode || 'self_service'),
+          lockSelfServiceMode: Boolean(s.lockSelfServiceMode ?? ex?.lockSelfServiceMode ?? true),
+          autoPrintReceipt: Boolean(s.autoPrintReceipt ?? ex?.autoPrintReceipt ?? false),
+          printerName: s.printerName ?? ex?.printerName ?? null,
+          printerPaperWidth: s.printerPaperWidth ?? ex?.printerPaperWidth ?? null,
+          terminalRole: s.terminalRole ?? ex?.terminalRole ?? null,
+          centralServerAddress: s.centralServerAddress ?? ex?.centralServerAddress ?? null,
+          autoBackupEnabled: Boolean(s.autoBackupEnabled ?? ex?.autoBackupEnabled ?? false),
+          autoBackupIntervalHours: Math.max(1, toIntZero(s.autoBackupIntervalHours ?? ex?.autoBackupIntervalHours ?? 1)),
+          telegramBotToken: String(s.telegramBotToken || ex?.telegramBotToken || ''),
+          telegramChatId: String(s.telegramChatId || ex?.telegramChatId || ''),
+          baleBotToken: String(s.baleBotToken || ex?.baleBotToken || ''),
+          baleChatId: String(s.baleChatId || ex?.baleChatId || ''),
+          lastAutoBackupAt: sanitizePersianText(s.lastAutoBackupAt ?? ex?.lastAutoBackupAt) || null,
+          lastAutoBackupStatus: sanitizePersianText(s.lastAutoBackupStatus ?? ex?.lastAutoBackupStatus) || null,
+          isRawInitialized: Boolean(s.isRawInitialized ?? ex?.isRawInitialized ?? false),
+          requireLoginOnStart: Boolean(s.requireLoginOnStart ?? ex?.requireLoginOnStart ?? false),
+          autoBackupBeforeUpdate: Boolean(s.autoBackupBeforeUpdate ?? ex?.autoBackupBeforeUpdate ?? true),
+          hideCostPriceFromKitchen: Boolean(s.hideCostPriceFromKitchen ?? ex?.hideCostPriceFromKitchen ?? false),
+          centralLicenseInfo: s.centralLicenseInfo ?? ex?.centralLicenseInfo ?? null,
+          quickBeveragesCurrencySynced: Boolean(s._quickBeveragesCurrencySynced ?? true),
+          isDefaultSeed: Boolean(s._isDefaultSeed ?? false),
+          updatedAt: toDateOrNow(s.updatedAt),
+          updatedAtMs: Math.max(incMs, exMs),
+        };
+        await tx
+          .insert(settings)
+          .values(values)
+          .onConflictDoUpdate({ target: settings.id, set: values });
+      }
+    }
+  }
+
+  // 3. Accounts (upsert by unique code)
+  if (Array.isArray(data.accounts)) {
+    for (const a of data.accounts) {
+      if (!a || !a.code) continue;
+      const code = String(a.code).trim();
+      const incMs = extractUpdatedAtMs(a);
+      await tx
+        .insert(accounts)
+        .values({
+          code,
+          name: sanitizePersianText(a.name),
+          type: String(a.type || 'asset'),
+          isSystem: Boolean(a.isSystem ?? true),
+          description: sanitizePersianText(a.description) || null,
+          isDefaultSeed: Boolean(a._isDefaultSeed ?? false),
+          updatedAt: toDateOrNow(a.updatedAt),
+          updatedAtMs: incMs,
+        })
+        .onConflictDoUpdate({
+          target: accounts.code,
+          set: {
+            name: sanitizePersianText(a.name),
+            type: String(a.type || 'asset'),
+            description: sanitizePersianText(a.description) || null,
+            updatedAt: toDateOrNow(a.updatedAt),
+            updatedAtMs: incMs,
+          },
+        });
+    }
+  }
+
+  // 4. AppUsers (upsert by unique normalized username)
+  if (Array.isArray(data.appUsers)) {
+    for (const u of data.appUsers) {
+      if (!u || !u.username) continue;
+      const username = String(u.username).trim().toLowerCase();
+      const existingU = await tx.select().from(appUsers).where(eq(appUsers.username, username));
+      const incMs = extractUpdatedAtMs(u);
+      const exMs = existingU[0]?.updatedAtMs || 0;
+      if (existingU.length > 0 && (u._isDefaultSeed || incMs < exMs)) continue;
+      const cleanName = sanitizePersianText(u.fullName) || username;
+      const values = {
+        username,
+        fullName: cleanName,
+        pin: normalizePinServer(u.pin) || '1234',
+        roleLabel: sanitizePersianText(u.roleLabel) || 'کاربر',
+        isAdmin: Boolean(u.isAdmin),
+        permissions: Array.isArray(u.permissions) ? u.permissions.map(String) : [],
+        isActive: u.isActive !== false,
+        isDefaultSeed: Boolean(u._isDefaultSeed ?? false),
+        createdAt: toDateOrNow(u.createdAt),
+        updatedAt: toDateOrNow(u.updatedAt),
+        updatedAtMs: Math.max(incMs, exMs),
+      };
+      await tx
+        .insert(appUsers)
+        .values(values)
+        .onConflictDoUpdate({ target: appUsers.username, set: values });
+    }
+  }
+
+  // 5. Categories
+  if (Array.isArray(data.categories)) {
+    const exCats = await tx.select().from(categories);
+    for (const c of data.categories) {
+      if (!c || !c.name) continue;
+      const name = sanitizePersianText(c.name);
+      const incMs = extractUpdatedAtMs(c);
+      const match = exCats.find((x) => (c.id && x.id === Number(c.id)) || x.name === name);
+      if (match) {
+        if (incMs >= match.updatedAtMs) {
+          await tx
+            .update(categories)
+            .set({ name, updatedAt: toDateOrNow(c.updatedAt), updatedAtMs: incMs })
+            .where(eq(categories.id, match.id));
+        }
+      } else {
+        const insertVals = c.id && !exCats.some((x) => x.id === Number(c.id))
+          ? {
+              id: Number(c.id),
+              name,
+              isDefaultSeed: Boolean(c._isDefaultSeed ?? false),
+              updatedAt: toDateOrNow(c.updatedAt),
+              updatedAtMs: incMs,
+            }
+          : {
+              name,
+              isDefaultSeed: Boolean(c._isDefaultSeed ?? false),
+              updatedAt: toDateOrNow(c.updatedAt),
+              updatedAtMs: incMs,
+            };
+        const [ins] = await tx.insert(categories).values(insertVals).returning();
+        if (ins) exCats.push(ins);
+      }
+    }
+  }
+
+  // 6. Menu Items
+  if (Array.isArray(data.menuItems)) {
+    const exMenus = await tx.select().from(menuItems);
+    for (const m of data.menuItems) {
+      if (!m || !m.name) continue;
+      const name = sanitizePersianText(m.name);
+      const incMs = extractUpdatedAtMs(m);
+      const match = exMenus.find((x) => (m.id && x.id === Number(m.id)) || x.name === name);
+      const values = {
+        categoryId: toIntZero(m.categoryId) || 1,
+        name,
+        price: toIntZero(m.price),
+        isActive: m.isActive !== false,
+        image: m.image ?? null,
+        isQuickBeverage: Boolean(m.isQuickBeverage ?? false),
+        isDefaultSeed: Boolean(m._isDefaultSeed ?? false),
+        updatedAt: toDateOrNow(m.updatedAt),
+        updatedAtMs: incMs,
+      };
+      if (match) {
+        if (incMs >= match.updatedAtMs) {
+          await tx.update(menuItems).set(values).where(eq(menuItems.id, match.id));
+        }
+      } else {
+        const insertVals =
+          m.id && !exMenus.some((x) => x.id === Number(m.id)) ? { id: Number(m.id), ...values } : values;
+        const [ins] = await tx.insert(menuItems).values(insertVals).returning();
+        if (ins) exMenus.push(ins);
+      }
+    }
+  }
+
+  // 7. Bank Accounts
+  if (Array.isArray(data.bankAccounts)) {
+    const exBanks = await tx.select().from(bankAccounts);
+    for (const b of data.bankAccounts) {
+      if (!b || !b.bankName) continue;
+      const bankName = sanitizePersianText(b.bankName);
+      const incMs = extractUpdatedAtMs(b);
+      const match = exBanks.find(
+        (x) =>
+          (b.id && x.id === Number(b.id)) ||
+          (x.bankName === bankName && (!b.cardNumber || x.cardNumber === b.cardNumber))
+      );
+      const values = {
+        bankName,
+        accountNumber: String(b.accountNumber || ''),
+        cardNumber: String(b.cardNumber || ''),
+        iban: b.iban ?? null,
+        posTerminalId: b.posTerminalId ?? null,
+        hasPos: b.hasPos !== false,
+        hasChequeBook: Boolean(b.hasChequeBook ?? false),
+        chequeBookSeries: b.chequeBookSeries ?? null,
+        chequeBookPages: toIntZero(b.chequeBookPages ?? 50),
+        initialBalance: toIntZero(b.initialBalance),
+        currentBalance: toIntZero(b.currentBalance),
+        isDefaultPos: Boolean(b.isDefaultPos ?? false),
+        isActive: b.isActive !== false,
+        updatedAt: toDateOrNow(b.updatedAt),
+        updatedAtMs: incMs,
+      };
+      if (match) {
+        if (incMs >= match.updatedAtMs) {
+          await tx.update(bankAccounts).set(values).where(eq(bankAccounts.id, match.id));
+        }
+      } else {
+        const [ins] = await tx
+          .insert(bankAccounts)
+          .values(b.id ? { id: Number(b.id), ...values } : values)
+          .onConflictDoUpdate({ target: bankAccounts.id, set: values })
+          .returning();
+        if (ins) exBanks.push(ins);
+      }
+    }
+  }
+
+  // 8. Customers
+  if (Array.isArray(data.customers)) {
+    const exCust = await tx.select().from(customers);
+    for (const c of data.customers) {
+      if (!c) continue;
+      const incMs = extractUpdatedAtMs(c);
+      const match = exCust.find(
+        (x) => (c.phone && x.phone === String(c.phone)) || (c.id && x.id === Number(c.id))
+      );
+      const values = {
+        phone: String(c.phone || ''),
+        name: sanitizePersianText(c.name) || 'مشتری',
+        subscriptionCode: String(c.subscriptionCode || ''),
+        address: sanitizePersianText(c.address),
+        createdAt: toDateOrNow(c.createdAt),
+        updatedAt: toDateOrNow(c.updatedAt),
+        updatedAtMs: incMs,
+      };
+      if (match) {
+        if (incMs >= match.updatedAtMs) {
+          await tx.update(customers).set(values).where(eq(customers.id, match.id));
+        }
+      } else {
+        const [ins] = await tx.insert(customers).values(values).returning();
+        if (ins) exCust.push(ins);
+      }
+    }
+  }
+
+  // 9. Persons
+  if (Array.isArray(data.persons)) {
+    const exPersons = await tx.select().from(persons);
+    for (const p of data.persons) {
+      if (!p || !p.name) continue;
+      const name = sanitizePersianText(p.name);
+      const incMs = extractUpdatedAtMs(p);
+      const match = exPersons.find((x) => (p.id && x.id === Number(p.id)) || x.name === name);
+      const values = {
+        name,
+        role: String(p.role || 'supplier'),
+        phone: String(p.phone || ''),
+        code: p.code ?? null,
+        address: sanitizePersianText(p.address) || null,
+        description: sanitizePersianText(p.description) || null,
+        initialBalance: toIntZero(p.initialBalance),
+        monthlySalary: toIntZero(p.monthlySalary),
+        employmentStartDate: toDateOrNull(p.employmentStartDate),
+        accrueCurrentMonthImmediately: p.accrueCurrentMonthImmediately !== false,
+        createdAt: toDateOrNow(p.createdAt),
+        updatedAt: toDateOrNow(p.updatedAt),
+        updatedAtMs: incMs,
+      };
+      if (match) {
+        if (incMs >= match.updatedAtMs) {
+          await tx.update(persons).set(values).where(eq(persons.id, match.id));
+        }
+      } else {
+        const insertVals =
+          p.id && !exPersons.some((x) => x.id === Number(p.id)) ? { id: Number(p.id), ...values } : values;
+        const [ins] = await tx.insert(persons).values(insertVals).returning();
+        if (ins) exPersons.push(ins);
+      }
+    }
+  }
+
+  // 10. Raw Materials
+  if (Array.isArray(data.rawMaterials)) {
+    const exMats = await tx.select().from(rawMaterials);
+    for (const rm of data.rawMaterials) {
+      if (!rm || !rm.name) continue;
+      const name = sanitizePersianText(rm.name);
+      const unit = sanitizePersianText(rm.unit) || 'عدد';
+      const incMs = extractUpdatedAtMs(rm);
+      const match = exMats.find((x) => (rm.id && x.id === Number(rm.id)) || (!rm.id && x.name === name));
+      const values = {
+        name,
+        unit,
+        unitsPerPackage: rm.unitsPerPackage !== undefined ? toFloatZero(rm.unitsPerPackage) : null,
+        currentQty: toFloatZero(rm.currentQty),
+        minQty: toFloatZero(rm.minQty),
+        avgCost: toIntZero(rm.avgCost),
+        lastPurchasePrice: toIntZero(rm.lastPurchasePrice),
+        updatedAt: toDateOrNow(rm.updatedAt),
+        updatedAtMs: incMs,
+      };
+      if (match) {
+        if (incMs >= match.updatedAtMs) {
+          await tx.update(rawMaterials).set(values).where(eq(rawMaterials.id, match.id));
+        }
+      } else {
+        const insertVals =
+          rm.id && !exMats.some((x) => x.id === Number(rm.id)) ? { id: Number(rm.id), ...values } : values;
+        const [ins] = await tx.insert(rawMaterials).values(insertVals).returning();
+        if (ins) exMats.push(ins);
+      }
+    }
+  }
+
+  // 11. Production Recipes
+  if (Array.isArray(data.productionRecipes)) {
+    for (const r of data.productionRecipes) {
+      if (!r || !r.menuItemId) continue;
+      const incMs = extractUpdatedAtMs(r);
+      const values = {
+        menuItemId: toIntZero(r.menuItemId),
+        menuItemName: sanitizePersianText(r.menuItemName),
+        ingredients: Array.isArray(r.ingredients) ? r.ingredients : [],
+        laborCost: toIntZero(r.laborCost),
+        overheadCost: toIntZero(r.overheadCost),
+        packagingCost: toIntZero(r.packagingCost),
+        notes: sanitizePersianText(r.notes) || null,
+        updatedAt: toDateOrNow(r.updatedAt),
+        updatedAtMs: incMs,
+      };
+      await tx
+        .insert(productionRecipes)
+        .values(values)
+        .onConflictDoUpdate({ target: productionRecipes.menuItemId, set: values });
+    }
+  }
+
+  // 12. Orders (BATCHED UPSERT BY invoiceNumber - NEVER DROPPING EXISTING ORDERS!)
+  if (Array.isArray(data.orders) && data.orders.length > 0) {
+    const incomingInvNums: number[] = Array.from(
+      new Set<number>(
+        data.orders
+          .map((o: any) => toIntOrNull(o?.invoiceNumber))
+          .filter((n: number | null): n is number => n !== null && n > 0)
+      )
+    );
+    const existingOrderMap = new Map<number, number>();
+    if (incomingInvNums.length > 0) {
+      const existingRows = await tx
+        .select({ invoiceNumber: orders.invoiceNumber, updatedAtMs: orders.updatedAtMs })
+        .from(orders)
+        .where(inArray(orders.invoiceNumber, incomingInvNums));
+      for (const row of existingRows) {
+        existingOrderMap.set(row.invoiceNumber, row.updatedAtMs);
+      }
+    }
+
+    const toInsert: any[] = [];
+    for (const o of data.orders) {
+      const invNum = toIntOrNull(o?.invoiceNumber);
+      if (!invNum || invNum <= 0) continue;
+      const incMs = extractUpdatedAtMs(o);
+      const exMs = existingOrderMap.get(invNum);
+
+      const cleanOrderRow = {
+        invoiceNumber: invNum,
+        createdAt: toDateOrNow(o.createdAt),
+        customerPhone: String(o.customerPhone || ''),
+        customerName: sanitizePersianText(o.customerName) || null,
+        customerSubscriptionCode: o.customerSubscriptionCode ? String(o.customerSubscriptionCode) : null,
+        customerAddress: sanitizePersianText(o.customerAddress) || null,
+        items: Array.isArray(o.items) ? o.items : [],
+        subtotal: toIntZero(o.subtotal),
+        discountType: String(o.discountType || 'none'),
+        discountValue: toIntZero(o.discountValue),
+        taxEnabled: Boolean(o.taxEnabled),
+        taxPercentage: toFloatZero(o.taxPercentage),
+        taxAmount: toIntZero(o.taxAmount),
+        total: toIntZero(o.total),
+        status: String(o.status || 'paid'),
+        invoiceMode: String(o.invoiceMode || 'self_service'),
+        selfServiceGuests: toIntOrNull(o.selfServiceGuests),
+        selfServiceHalfPriceGuests: toIntOrNull(o.selfServiceHalfPriceGuests),
+        selfServiceUnitPrice: toIntOrNull(o.selfServiceUnitPrice),
+        selfServiceHalfPriceUnitPrice: toIntOrNull(o.selfServiceHalfPriceUnitPrice),
+        selfServiceDrinkNote: sanitizePersianText(o.selfServiceDrinkNote) || null,
+        paymentMethod: o.paymentMethod ? String(o.paymentMethod) : null,
+        bankId: toIntOrNull(o.bankId),
+        bankName: sanitizePersianText(o.bankName) || null,
+        cashAmount: toIntOrNull(o.cashAmount),
+        cardAmount: toIntOrNull(o.cardAmount),
+        personId: toIntOrNull(o.personId),
+        cogsAmount: toIntOrNull(o.cogsAmount),
+        updatedAt: toDateOrNow(o.updatedAt || o.createdAt),
+        updatedAtMs: Math.max(incMs, exMs || 0),
+      };
+
+      if (exMs === undefined) {
+        toInsert.push(cleanOrderRow);
+      } else if (incMs >= exMs) {
+        await tx
+          .update(orders)
+          .set(cleanOrderRow)
+          .where(eq(orders.invoiceNumber, invNum));
+      }
+    }
+
+    // Batch inserts in chunks of 250
+    for (let i = 0; i < toInsert.length; i += 250) {
+      const chunk = toInsert.slice(i, i + 250);
+      await tx.insert(orders).values(chunk).onConflictDoNothing({ target: orders.invoiceNumber });
+    }
+  }
+
+  // 13. Journal Vouchers (BATCHED UPSERT BY voucherNumber)
+  if (Array.isArray(data.journalVouchers) && data.journalVouchers.length > 0) {
+    const incomingVNums: number[] = Array.from(
+      new Set<number>(
+        data.journalVouchers
+          .map((v: any) => toIntOrNull(v?.voucherNumber))
+          .filter((n: number | null): n is number => n !== null && n > 0)
+      )
+    );
+    const existingVMap = new Map<number, number>();
+    if (incomingVNums.length > 0) {
+      const existingRows = await tx
+        .select({ voucherNumber: journalVouchers.voucherNumber, updatedAtMs: journalVouchers.updatedAtMs })
+        .from(journalVouchers)
+        .where(inArray(journalVouchers.voucherNumber, incomingVNums));
+      for (const row of existingRows) {
+        existingVMap.set(row.voucherNumber, row.updatedAtMs);
+      }
+    }
+
+    const toInsert: any[] = [];
+    for (const v of data.journalVouchers) {
+      const vNum = toIntOrNull(v?.voucherNumber);
+      if (!vNum || vNum <= 0) continue;
+      const incMs = extractUpdatedAtMs(v);
+      const exMs = existingVMap.get(vNum);
+
+      const cleanVoucherRow = {
+        voucherNumber: vNum,
+        date: toDateOrNow(v.date),
+        description: sanitizePersianText(v.description),
+        type: String(v.type || 'auto_sale'),
+        referenceId: toIntOrNull(v.referenceId),
+        salaryPeriodKey: v.salaryPeriodKey ? String(v.salaryPeriodKey) : null,
+        bankId: toIntOrNull(v.bankId),
+        bankName: sanitizePersianText(v.bankName) || null,
+        lines: Array.isArray(v.lines) ? v.lines : [],
+        totalAmount: toIntZero(v.totalAmount),
+        updatedAt: toDateOrNow(v.updatedAt || v.date),
+        updatedAtMs: Math.max(incMs, exMs || 0),
+      };
+
+      if (exMs === undefined) {
+        toInsert.push(cleanVoucherRow);
+      } else if (incMs >= exMs) {
+        await tx
+          .update(journalVouchers)
+          .set(cleanVoucherRow)
+          .where(eq(journalVouchers.voucherNumber, vNum));
+      }
+    }
+
+    for (let i = 0; i < toInsert.length; i += 250) {
+      const chunk = toInsert.slice(i, i + 250);
+      await tx
+        .insert(journalVouchers)
+        .values(chunk)
+        .onConflictDoNothing({ target: journalVouchers.voucherNumber });
+    }
+  }
+
+  // 14. Inventory Transactions (dedupe by composite signature or existing id)
+  if (Array.isArray(data.inventoryTransactions) && data.inventoryTransactions.length > 0) {
+    const exTxs = await tx
+      .select({
+        id: inventoryTransactions.id,
+        materialId: inventoryTransactions.materialId,
+        date: inventoryTransactions.date,
+        type: inventoryTransactions.type,
+        quantity: inventoryTransactions.quantity,
+        description: inventoryTransactions.description,
+      })
+      .from(inventoryTransactions);
+
+    const existingSig = new Set(
+      exTxs.map(
+        (t) => `${t.materialId}|${new Date(t.date).toISOString()}|${t.type}|${t.quantity}|${t.description}`
+      )
+    );
+
+    const toInsert: any[] = [];
+    for (const t of data.inventoryTransactions) {
+      if (!t) continue;
+      const d = toDateOrNow(t.date);
+      const desc = sanitizePersianText(t.description);
+      const matId = toIntZero(t.materialId);
+      const qty = toFloatZero(t.quantity);
+      const type = String(t.type || 'out_sale_bom');
+      const sig = `${matId}|${d.toISOString()}|${type}|${qty}|${desc}`;
+      if (existingSig.has(sig)) continue;
+      existingSig.add(sig);
+      toInsert.push({
+        materialId: matId,
+        materialName: sanitizePersianText(t.materialName) || 'کالا',
+        unit: sanitizePersianText(t.unit) || 'عدد',
+        date: d,
+        type,
+        quantity: qty,
+        unitPrice: toIntZero(t.unitPrice),
+        totalPrice: toIntZero(t.totalPrice),
+        balanceQtyAfter: toFloatZero(t.balanceQtyAfter),
+        balanceValueAfter: toIntZero(t.balanceValueAfter),
+        personId: toIntOrNull(t.personId),
+        personName: sanitizePersianText(t.personName) || null,
+        paymentMethod: t.paymentMethod ? String(t.paymentMethod) : null,
+        bankName: sanitizePersianText(t.bankName) || null,
+        description: desc,
+        updatedAt: toDateOrNow(t.updatedAt || d),
+        updatedAtMs: extractUpdatedAtMs(t),
+      });
+    }
+
+    for (let i = 0; i < toInsert.length; i += 250) {
+      await tx.insert(inventoryTransactions).values(toInsert.slice(i, i + 250));
+    }
+  }
+
+  // 15. Cheques
+  if (Array.isArray(data.cheques) && data.cheques.length > 0) {
+    const exCh = await tx.select().from(cheques);
+    for (const ch of data.cheques) {
+      if (!ch || !ch.chequeNumber) continue;
+      const num = String(ch.chequeNumber).trim();
+      const incMs = extractUpdatedAtMs(ch);
+      const match = exCh.find((x) => x.chequeNumber === num || (ch.id && x.id === Number(ch.id)));
+      const values = {
+        chequeNumber: num,
+        type: String(ch.type || 'issued'),
+        amount: toIntZero(ch.amount),
+        issueDate: toDateOrNow(ch.issueDate),
+        dueDate: toDateOrNow(ch.dueDate),
+        bankId: toIntOrNull(ch.bankId),
+        bankName: sanitizePersianText(ch.bankName),
+        personId: toIntOrNull(ch.personId),
+        personName: sanitizePersianText(ch.personName),
+        description: sanitizePersianText(ch.description),
+        status: String(ch.status || 'pending'),
+        clearedAt: toDateOrNull(ch.clearedAt),
+        updatedAt: toDateOrNow(ch.updatedAt),
+        updatedAtMs: incMs,
+      };
+      if (match) {
+        if (incMs >= match.updatedAtMs) {
+          await tx.update(cheques).set(values).where(eq(cheques.id, match.id));
+        }
+      } else {
+        await tx.insert(cheques).values(values);
+      }
+    }
+  }
+
+  // 16. Kitchen Productions
+  if (Array.isArray(data.kitchenProductions) && data.kitchenProductions.length > 0) {
+    const exKp = await tx.select().from(kitchenProductions);
+    for (const kp of data.kitchenProductions) {
+      if (!kp) continue;
+      const bNum = toIntZero(kp.batchNumber);
+      const incMs = extractUpdatedAtMs(kp);
+      const match = exKp.find((x) => (bNum > 0 && x.batchNumber === bNum) || (kp.id && x.id === Number(kp.id)));
+      const values = {
+        batchNumber: bNum || 1,
+        createdAt: toDateOrNow(kp.createdAt),
+        shiftLabel: sanitizePersianText(kp.shiftLabel),
+        chefName: sanitizePersianText(kp.chefName),
+        items: Array.isArray(kp.items) ? kp.items : [],
+        materialConsumptions: Array.isArray(kp.materialConsumptions) ? kp.materialConsumptions : [],
+        totalPortions: toIntZero(kp.totalPortions),
+        totalMaterialsCost: toIntZero(kp.totalMaterialsCost),
+        totalLaborAndOverheadCost: toIntZero(kp.totalLaborAndOverheadCost),
+        totalBatchCost: toIntZero(kp.totalBatchCost),
+        notes: sanitizePersianText(kp.notes) || null,
+        updatedAt: toDateOrNow(kp.updatedAt),
+        updatedAtMs: incMs,
+      };
+      if (match) {
+        if (incMs >= match.updatedAtMs) {
+          await tx.update(kitchenProductions).set(values).where(eq(kitchenProductions.id, match.id));
+        }
+      } else {
+        await tx.insert(kitchenProductions).values(values);
+      }
+    }
+  }
+
+  // 17. Cash Closures (Z-Reports)
+  if (Array.isArray(data.cashClosures) && data.cashClosures.length > 0) {
+    const exCc = await tx.select().from(cashClosures);
+    for (const cc of data.cashClosures) {
+      if (!cc) continue;
+      const closedAt = toDateOrNow(cc.closedAt);
+      const dateLabel = sanitizePersianText(cc.dateLabel);
+      const incMs = extractUpdatedAtMs(cc);
+      const match = exCc.find(
+        (x) =>
+          (dateLabel && x.dateLabel === dateLabel && Math.abs(new Date(x.closedAt).getTime() - closedAt.getTime()) < 60000) ||
+          (cc.id && x.id === Number(cc.id))
+      );
+      const values = {
+        closedAt,
+        dateLabel,
+        cashierName: sanitizePersianText(cc.cashierName),
+        totalSales: toIntZero(cc.totalSales),
+        orderCount: toIntZero(cc.orderCount),
+        selfServiceCount: toIntZero(cc.selfServiceCount),
+        expectedCash: toIntZero(cc.expectedCash),
+        actualCash: toIntZero(cc.actualCash),
+        cashDiscrepancy: toIntZero(cc.cashDiscrepancy),
+        totalCard: toIntZero(cc.totalCard),
+        totalCredit: toIntZero(cc.totalCredit),
+        bankBreakdown: Array.isArray(cc.bankBreakdown) ? cc.bankBreakdown : [],
+        notes: sanitizePersianText(cc.notes) || null,
+        updatedAt: toDateOrNow(cc.updatedAt || closedAt),
+        updatedAtMs: incMs,
+      };
+      if (match) {
+        if (incMs >= match.updatedAtMs) {
+          await tx.update(cashClosures).set(values).where(eq(cashClosures.id, match.id));
+        }
+      } else {
+        await tx.insert(cashClosures).values(values);
+      }
+    }
+  }
+}
+
+async function syncPgSequencesInTx(
+  tx: Parameters<Parameters<typeof db.transaction>[0]>[0]
+) {
+  const serialTables = [
+    'settings',
+    'app_users',
+    'categories',
+    'menu_items',
+    'customers',
+    'orders',
+    'accounts',
+    'bank_accounts',
+    'persons',
+    'journal_vouchers',
+    'cheques',
+    'raw_materials',
+    'inventory_transactions',
+    'production_recipes',
+    'kitchen_productions',
+    'cash_closures',
+  ];
+  for (const tbl of serialTables) {
+    await tx.execute(
+      sql.raw(
+        `SELECT setval(pg_get_serial_sequence('${tbl}', 'id'), COALESCE((SELECT MAX(id) FROM "${tbl}"), 1), true)`
+      )
+    );
+  }
+}
+
+export async function syncDatabaseIntoPg(incomingData: any, clientRev: number = 0) {
+  try {
+    const meta = await getDbMeta();
+    const serverHasData = await hasAnyBusinessDataInPg();
+
+    const hasIncoming =
+      incomingData &&
+      typeof incomingData === 'object' &&
+      ((Array.isArray(incomingData.orders) && incomingData.orders.length > 0) ||
+        (Array.isArray(incomingData.settings) && incomingData.settings.length > 0) ||
+        (Array.isArray(incomingData.journalVouchers) && incomingData.journalVouchers.length > 0) ||
+        (Array.isArray(incomingData.menuItems) && incomingData.menuItems.length > 0) ||
+        (Array.isArray(incomingData.categories) && incomingData.categories.length > 0) ||
+        (Array.isArray(incomingData.bankAccounts) && incomingData.bankAccounts.length > 0) ||
+        (Array.isArray(incomingData.cashClosures) && incomingData.cashClosures.length > 0) ||
+        (Array.isArray(incomingData.appUsers) && incomingData.appUsers.length > 0) ||
+        (incomingData.deletedRecordsV3 && Object.keys(incomingData.deletedRecordsV3).length > 0));
+
+    if (serverHasData && !hasIncoming) {
+      return { conflict: true, reason: 'EMPTY_CLIENT', rev: meta.rev };
+    }
+
+    if (meta.lastRawResetRev > 0 && clientRev > 0 && clientRev < meta.lastRawResetRev) {
+      return { conflict: true, reason: 'OUTDATED_CLIENT', rev: meta.rev };
+    }
+
+    const nextRev = meta.rev + 1;
+    await db.transaction(async (tx) => {
+      await applySnapshotUpsertInTx(tx, incomingData, { applyTombstones: true });
+      await syncPgSequencesInTx(tx);
+      await tx
+        .insert(dbMeta)
+        .values({ key: META_KEY, rev: nextRev, lastRawResetRev: meta.lastRawResetRev, updatedAt: new Date() })
+        .onConflictDoUpdate({
+          target: dbMeta.key,
+          set: { rev: nextRev, updatedAt: new Date() },
+        });
+    });
+
+    const exported = await exportFullDatabaseFromPg();
+    return { conflict: false, rev: nextRev, data: exported.data };
+  } catch (error) {
+    console.error('Database query failed in syncDatabaseIntoPg:', error);
+    throw new Error('Failed to synchronize database with PostgreSQL.', { cause: error });
+  }
+}
+
+export async function rawResetDatabaseInPg(
+  cleanData: any,
+  options?: { explicitFactoryReset?: boolean }
+) {
+  try {
+    const hasMeaningfulPayload =
+      cleanData &&
+      typeof cleanData === 'object' &&
+      ((Array.isArray(cleanData.orders) && cleanData.orders.length > 0) ||
+        (Array.isArray(cleanData.journalVouchers) && cleanData.journalVouchers.length > 0) ||
+        (Array.isArray(cleanData.appUsers) && cleanData.appUsers.length > 0) ||
+        (Array.isArray(cleanData.settings) && cleanData.settings.length > 0) ||
+        (Array.isArray(cleanData.bankAccounts) && cleanData.bankAccounts.length > 0) ||
+        (Array.isArray(cleanData.menuItems) && cleanData.menuItems.length > 0));
+
+    if (!hasMeaningfulPayload && !options?.explicitFactoryReset) {
+      throw new Error('از بازنشانی دیتابیس با فایل یا داده خالی جلوگیری شد.');
+    }
+
+    const meta = await getDbMeta();
+    const nextRev = meta.rev + 1000;
+
+    await db.transaction(async (tx) => {
+      await tx.delete(syncTombstones);
+      await tx.delete(orders);
+      await tx.delete(journalVouchers);
+      await tx.delete(inventoryTransactions);
+      await tx.delete(kitchenProductions);
+      await tx.delete(cashClosures);
+      await tx.delete(cheques);
+      await tx.delete(productionRecipes);
+      await tx.delete(rawMaterials);
+      await tx.delete(persons);
+      await tx.delete(bankAccounts);
+      await tx.delete(customers);
+      await tx.delete(menuItems);
+      await tx.delete(categories);
+      await tx.delete(accounts);
+      await tx.delete(appUsers);
+      await tx.delete(settings);
+
+      if (cleanData && typeof cleanData === 'object') {
+        await applySnapshotUpsertInTx(tx, cleanData, { applyTombstones: false });
+        await syncPgSequencesInTx(tx);
+      }
+
+      await tx
+        .insert(dbMeta)
+        .values({ key: META_KEY, rev: nextRev, lastRawResetRev: nextRev, updatedAt: new Date() })
+        .onConflictDoUpdate({
+          target: dbMeta.key,
+          set: { rev: nextRev, lastRawResetRev: nextRev, updatedAt: new Date() },
+        });
+    });
+
+    return { ok: true, rev: nextRev };
+  } catch (error) {
+    console.error('Database query failed in rawResetDatabaseInPg:', error);
+    throw new Error('Failed to reset PostgreSQL database.', { cause: error });
+  }
+}
+
+export async function seedMasterSnapshotIfEmpty(snapshot: any): Promise<{ seeded: boolean; orderCount: number }> {
+  try {
+    const alreadyHas = await hasAnyBusinessDataInPg();
+    if (alreadyHas) {
+      const [{ c }] = await db.select({ c: count() }).from(orders);
+      return { seeded: false, orderCount: c };
+    }
+
+    await db.transaction(async (tx) => {
+      await applySnapshotUpsertInTx(tx, snapshot, { applyTombstones: false });
+      await syncPgSequencesInTx(tx);
+      await tx
+        .insert(dbMeta)
+        .values({ key: META_KEY, rev: 100, lastRawResetRev: 0, updatedAt: new Date() })
+        .onConflictDoUpdate({
+          target: dbMeta.key,
+          set: { rev: 100, updatedAt: new Date() },
+        });
+    });
+
+    const [{ c }] = await db.select({ c: count() }).from(orders);
+    return { seeded: true, orderCount: c };
+  } catch (error) {
+    console.error('Database query failed in seedMasterSnapshotIfEmpty:', error);
+    throw new Error('Failed to seed master database into PostgreSQL.', { cause: error });
+  }
+}
+
+export async function updateServerLicenseInSettings(licenseRecord: Record<string, any>) {
+  try {
+    const meta = await getDbMeta();
+    const existing = await db.select().from(settings).where(eq(settings.id, 1));
+    if (existing.length > 0) {
+      await db
+        .update(settings)
+        .set({
+          centralLicenseInfo: licenseRecord,
+          updatedAt: new Date(),
+          updatedAtMs: Date.now(),
+        })
+        .where(eq(settings.id, 1));
+      await db
+        .update(dbMeta)
+        .set({ rev: meta.rev + 1, updatedAt: new Date() })
+        .where(eq(dbMeta.key, META_KEY));
+    }
+  } catch (error) {
+    console.error('Database query failed in updateServerLicenseInSettings:', error);
+  }
+}
+
+export async function updateAutoBackupStatusInPg(statusText: string, timestampLabel: string) {
+  try {
+    const existing = await db.select().from(settings).where(eq(settings.id, 1));
+    if (existing.length > 0) {
+      await db
+        .update(settings)
+        .set({
+          lastAutoBackupAt: timestampLabel,
+          lastAutoBackupStatus: statusText,
+        })
+        .where(eq(settings.id, 1));
+    }
+  } catch (error) {
+    console.error('Failed to update auto-backup status in PostgreSQL:', error);
+  }
+}

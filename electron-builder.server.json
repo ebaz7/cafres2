@@ -1,0 +1,45 @@
+{
+  "appId": "com.arkasystem.pos.server",
+  "productName": "Arka-Server-PostgreSQL",
+  "directories": {
+    "output": "dist-electron-server"
+  },
+  "files": [
+    "dist/**/*",
+    "main.cjs",
+    "electron/server-main.cjs",
+    "electron/preload.cjs",
+    "electron/build-mode.json",
+    "package.json"
+  ],
+  "extraResources": [
+    {
+      "from": "server.cjs",
+      "to": "server.cjs"
+    },
+    {
+      "from": "windows-installer",
+      "to": "windows-installer"
+    },
+    {
+      "from": "build-resources/postgresql",
+      "to": "postgresql"
+    }
+  ],
+  "nsis": {
+    "oneClick": false,
+    "perMachine": true,
+    "allowToChangeInstallationDirectory": true,
+    "runAfterFinish": true,
+    "include": "windows-installer/electron-server.nsh",
+    "shortcutName": "Arka Server (PostgreSQL)"
+  },
+  "win": {
+    "target": [
+      "nsis",
+      "portable"
+    ],
+    "icon": "src/assets/images/arka_logo.ico",
+    "requestedExecutionLevel": "requireAdministrator"
+  }
+}
