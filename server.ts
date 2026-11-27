@@ -38,6 +38,25 @@ const MASTER_EMERGENCY_KEY = 'ARKA-9999-MASTER-OVERRIDE-KEY';
 
 let isAutoBackupRunning = false;
 
+let cachedTsBuildId = '';
+let cachedTsBuildIdAt = 0;
+function getDistBuildIdNode(): string {
+  const now = Date.now();
+  if (cachedTsBuildId && now - cachedTsBuildIdAt < 3000) return cachedTsBuildId;
+  cachedTsBuildIdAt = now;
+  try {
+    const idxPath = path.resolve(__dirname, 'dist', 'index.html');
+    if (fs.existsSync(idxPath)) {
+      const stat = fs.statSync(idxPath);
+      const html = fs.readFileSync(idxPath, 'utf8');
+      const m = html.match(/index-[A-Za-z0-9_-]+\.js/);
+      cachedTsBuildId = m ? `${m[0]}_${Math.round(stat.mtimeMs)}` : `dist_${Math.round(stat.mtimeMs)}`;
+      return cachedTsBuildId;
+    }
+  } catch {}
+  return cachedTsBuildId || 'dev';
+}
+
 function fnvFallbackHexNode(str: string): string {
   let hash1 = 2166136261;
   let hash2 = 30503041;
@@ -103,6 +122,13 @@ function sendBotMessageNode(
     path.basename(String(fileName || 'arka_pg_backup.sql')).replace(/[^a-zA-Z0-9._-]/g, '_') || 'arka_pg_backup.sql';
 
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val: { ok: boolean; error?: string }) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+
     const boundary = '----WebKitFormBoundary' + Math.random().toString(36).substring(2);
     let bodyHead = '';
     bodyHead += `--${boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n${chatId}\r\n`;
@@ -119,6 +145,7 @@ function sendBotMessageNode(
         port: 443,
         path: `/bot${encodeURIComponent(token)}/sendDocument`,
         method: 'POST',
+        timeout: 25000,
         headers: {
           'Content-Type': `multipart/form-data; boundary=${boundary}`,
           'Content-Length': contentLength,
@@ -133,23 +160,27 @@ function sendBotMessageNode(
           try {
             const parsed = JSON.parse(resData || '{}');
             if (parsed.ok) {
-              resolve({ ok: true });
+              finish({ ok: true });
             } else {
               let errText = parsed.description || `کد ${res.statusCode}`;
               if (errText.includes('chat not found') || errText.includes('blocked') || errText.includes('deactivated')) {
                 errText = `کاربر/ادمین با شناسه چت (${chatId}) هنوز ربات را استارت نکرده است.`;
               }
-              resolve({ ok: false, error: errText });
+              finish({ ok: false, error: errText });
             }
           } catch {
-            resolve({ ok: false, error: `پاسخ نامعتبر از سرور (کد ${res.statusCode})` });
+            finish({ ok: false, error: `پاسخ نامعتبر از سرور (کد ${res.statusCode})` });
           }
         });
       }
     );
 
+    req.setTimeout(25000, () => {
+      req.destroy(new Error('اتصال به سرور پیام‌رسان بیش از حد طول کشید (Timeout)'));
+    });
+
     req.on('error', (e) => {
-      resolve({ ok: false, error: `خطای شبکه‌ای: ${e.message}` });
+      finish({ ok: false, error: `خطای شبکه‌ای: ${e.message}` });
     });
 
     req.write(bodyHead);
@@ -272,6 +303,8 @@ function writeAutoBackupLastSentMs(dataDir: string, ms: number) {
   } catch {}
 }
 
+let lastAutoBackupFailCooldownMs = 0;
+
 /**
  * Autonomous server-side PostgreSQL auto-backup runner (hourly/interval archive + Bale/Telegram bot delivery).
  * Reads settings and all tables 100% directly from PostgreSQL and prevents duplicate sends across tabs.
@@ -296,12 +329,15 @@ async function runScheduledPostgresAutoBackup(
     const nowMs = Date.now();
     const lastSentMs = readAutoBackupLastSentMs(dataDir);
 
-    if (!forceIntervalBypass && lastSentMs > 0 && nowMs - lastSentMs < intervalMs - 15_000) {
-      return { executed: false, reason: 'interval_not_elapsed' };
+    if (!forceIntervalBypass) {
+      if (lastSentMs > 0 && nowMs - lastSentMs < intervalMs - 60_000) {
+        return { executed: false, reason: 'interval_not_elapsed' };
+      }
+      if (lastAutoBackupFailCooldownMs > 0 && nowMs - lastAutoBackupFailCooldownMs < 5 * 60 * 1000) {
+        return { executed: false, reason: 'retry_cooldown' };
+      }
     }
 
-    // Reserve timestamp before outbound bot calls to avoid duplicate triggers across tabs
-    writeAutoBackupLastSentMs(dataDir, nowMs);
     writeServerSidePostgresBackup(dataDir, bundle.sql, 'auto_interval');
 
     const pad = (n: number) => String(n).padStart(2, '0');
@@ -316,37 +352,59 @@ async function runScheduledPostgresAutoBackup(
     );
 
     const results: string[] = [];
+    let anyBotSuccess = false;
     const hasBale = Boolean(s.baleBotToken?.trim() && s.baleChatId?.trim());
     const hasTelegram = Boolean(s.telegramBotToken?.trim() && s.telegramChatId?.trim());
+    const tasks: Array<Promise<void>> = [];
 
     if (hasBale) {
-      const r = await sendBotMessageNode(
-        s.baleBotToken.trim(),
-        s.baleChatId.trim(),
-        caption,
-        fileName,
-        bundle.sql,
-        'bale',
-        'application/sql; charset=utf-8'
+      tasks.push(
+        sendBotMessageNode(
+          s.baleBotToken.trim(),
+          s.baleChatId.trim(),
+          caption,
+          fileName,
+          bundle.sql,
+          'bale',
+          'application/sql; charset=utf-8'
+        ).then((r) => {
+          if (r.ok) anyBotSuccess = true;
+          results.push(r.ok ? '✅ بکاپ PostgreSQL به بله ارسال شد' : `⚠️ بله: ${r.error}`);
+        })
       );
-      results.push(r.ok ? '✅ بکاپ PostgreSQL به بله ارسال شد' : `⚠️ بله: ${r.error}`);
     }
 
     if (hasTelegram) {
-      const r = await sendBotMessageNode(
-        s.telegramBotToken.trim(),
-        s.telegramChatId.trim(),
-        caption,
-        fileName,
-        bundle.sql,
-        'telegram',
-        'application/sql; charset=utf-8'
+      tasks.push(
+        sendBotMessageNode(
+          s.telegramBotToken.trim(),
+          s.telegramChatId.trim(),
+          caption,
+          fileName,
+          bundle.sql,
+          'telegram',
+          'application/sql; charset=utf-8'
+        ).then((r) => {
+          if (r.ok) anyBotSuccess = true;
+          results.push(r.ok ? '✅ بکاپ PostgreSQL به تلگرام ارسال شد' : `⚠️ تلگرام: ${r.error}`);
+        })
       );
-      results.push(r.ok ? '✅ بکاپ PostgreSQL به تلگرام ارسال شد' : `⚠️ تلگرام: ${r.error}`);
+    }
+
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    } else {
+      results.push('💾 بکاپ خودکار PostgreSQL روی سرور ذخیره شد.');
     }
 
     if (!hasBale && !hasTelegram) {
-      results.push('💾 بکاپ خودکار PostgreSQL روی سرور ذخیره شد.');
+      writeAutoBackupLastSentMs(dataDir, nowMs);
+      lastAutoBackupFailCooldownMs = 0;
+    } else if (anyBotSuccess) {
+      writeAutoBackupLastSentMs(dataDir, nowMs);
+      lastAutoBackupFailCooldownMs = 0;
+    } else {
+      lastAutoBackupFailCooldownMs = nowMs;
     }
 
     await updateAutoBackupStatusInPg(results.join(' | '), now.toLocaleString('fa-IR'));
@@ -576,6 +634,7 @@ async function startServer() {
         ok: true,
         rev: meta.rev,
         lastRawResetRev: meta.lastRawResetRev,
+        appBuildId: getDistBuildIdNode(),
         lastModified: meta.updatedAt?.toISOString() || new Date().toISOString(),
         serverTimeMs: Date.now(),
       });
@@ -689,6 +748,32 @@ async function startServer() {
     }
   });
 
+  app.post('/api/db/settings', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const payload = req.body || {};
+      const incoming = payload.settings && typeof payload.settings === 'object' ? payload.settings : payload;
+      if (!incoming || typeof incoming !== 'object') {
+        res.status(400).json({ ok: false, error: 'ساختار تنظیمات معتبر نیست.' });
+        return;
+      }
+      const clientRev = Number(payload.clientRevision) || 0;
+      const result = await syncDatabaseIntoPg({ settings: [incoming] }, clientRev);
+      if (result.conflict) {
+        res.status(409).json({ ok: false, isOutdated: true, rev: result.rev, serverTimeMs: Date.now() });
+        return;
+      }
+      res.json({
+        ok: true,
+        rev: result.rev,
+        serverTimeMs: Date.now(),
+        settings: Array.isArray(result.data?.settings) ? result.data.settings[0] : incoming,
+      });
+    } catch (error) {
+      console.error('Error in POST /api/db/settings:', error);
+      res.status(500).json({ ok: false, error: 'خطا در ذخیره تنظیمات روی سرور مرکزی.' });
+    }
+  });
+
   app.post('/api/db/sync', requireAuth, async (req: AuthRequest, res) => {
     try {
       const payload = req.body || {};
@@ -697,6 +782,7 @@ async function startServer() {
         return;
       }
       const clientRev = Number(payload.clientRevision) || 0;
+      const preMeta = await getDbMeta();
       const result = await syncDatabaseIntoPg(payload.data, clientRev);
 
       if (result.conflict) {
@@ -713,12 +799,13 @@ async function startServer() {
         return;
       }
 
+      const shouldReturnMerged = clientRev === 0 || clientRev < preMeta.rev;
       res.json({
         ok: true,
         rev: result.rev,
         serverTimeMs: Date.now(),
-        merged: true,
-        data: result.data,
+        merged: shouldReturnMerged,
+        data: shouldReturnMerged ? result.data : undefined,
       });
     } catch (error) {
       console.error('Error in POST /api/db/sync:', error);
@@ -992,13 +1079,13 @@ async function startServer() {
     console.log(`Arka System server listening on port ${port}`);
   });
 
-  // Autonomous Server-Side PostgreSQL Auto-Backup Loop (every 5 minutes checks PostgreSQL interval)
+  // Autonomous Server-Side PostgreSQL Auto-Backup Loop (every 2 minutes checks PostgreSQL interval)
   setTimeout(() => {
     runScheduledPostgresAutoBackup(dataDir, false).catch(() => {});
   }, 30_000);
   setInterval(() => {
     runScheduledPostgresAutoBackup(dataDir, false).catch(() => {});
-  }, 5 * 60 * 1000);
+  }, 2 * 60 * 1000);
 }
 
 startServer().catch((err) => {

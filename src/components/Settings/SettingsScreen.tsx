@@ -27,6 +27,7 @@ import {
 import {
   notifyRawResetToCentralServer,
   pushToCentralServer,
+  pushSettingsFast,
   pullFromCentralServer,
   setBulkMutationInProgress,
   getNodeRole,
@@ -317,15 +318,41 @@ export default function SettingsScreen() {
     }
   };
 
-  const handleTestClientConnection = async () => {
-    let cleanHost = clientHostInput.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  const buildClientTargetUrl = () => {
+    const rawHost = clientHostInput.trim().replace(/\/+$/, '');
     const cleanPort = clientPortInput.trim();
-    if (!cleanHost) {
+    if (!rawHost) return '';
+    const hasExplicitHttps = /^https:\/\//i.test(rawHost);
+    const hasExplicitHttp = /^http:\/\//i.test(rawHost);
+    const cleanHost = rawHost.replace(/^https?:\/\//i, '');
+    const hasHostPort = /:\d+$/.test(cleanHost);
+
+    if (hasExplicitHttps) {
+      return `https://${cleanHost}`;
+    }
+    if (hasExplicitHttp) {
+      return cleanPort && !hasHostPort && cleanPort !== '80'
+        ? `http://${cleanHost}:${cleanPort}`
+        : `http://${cleanHost}`;
+    }
+    const isPageHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
+    if (hostType === 'domain') {
+      const useHttps = isPageHttps || cleanPort === '443' || !cleanPort || cleanPort === '80';
+      if (useHttps && cleanPort !== '80') {
+        return cleanPort && cleanPort !== '443' && !hasHostPort ? `https://${cleanHost}:${cleanPort}` : `https://${cleanHost}`;
+      }
+      return cleanPort && cleanPort !== '80' && !hasHostPort ? `http://${cleanHost}:${cleanPort}` : `http://${cleanHost}`;
+    }
+    return cleanPort && cleanPort !== '80' && !hasHostPort ? `http://${cleanHost}:${cleanPort}` : `http://${cleanHost}`;
+  };
+
+  const handleTestClientConnection = async () => {
+    const constructedUrl = buildClientTargetUrl();
+    if (!constructedUrl) {
       setTestConnResult({ ok: false, message: 'لطفاً آدرس آی‌پی یا نام دامنه سرور را وارد فرمایید.' });
       return;
     }
 
-    const constructedUrl = cleanPort ? `http://${cleanHost}:${cleanPort}` : `http://${cleanHost}`;
     setIsTestingConn(true);
     setTestConnResult(null);
 
@@ -357,18 +384,15 @@ export default function SettingsScreen() {
   };
 
   const handleApplyClientServerUrl = async () => {
-    let cleanHost = clientHostInput.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
-    const cleanPort = clientPortInput.trim();
-    if (!cleanHost) {
+    const constructedUrl = buildClientTargetUrl();
+    if (!constructedUrl) {
       showNotice('error', 'لطفاً ابتدا آدرس آی‌پی یا نام دامنه سرور را وارد فرمایید.');
       return;
     }
-    const constructedUrl = cleanPort ? `http://${cleanHost}:${cleanPort}` : `http://${cleanHost}`;
-    setServerUrl(constructedUrl);
     setNodeRole('client');
     setNodeRoleState('client');
+    setServerUrl(constructedUrl);
     showNotice('success', `این دستگاه به عنوان کلاینت با موفقیت به سرور مرکزی (${constructedUrl}) متصل شد.`);
-    await pullFromCentralServer(false);
   };
 
   const handleOptimizeDatabase = async () => {
@@ -398,7 +422,7 @@ export default function SettingsScreen() {
           if (data.ok && Array.isArray(data.printers) && data.printers.length > 0) {
             setDetectedPrinters(data.printers);
             if (data.printers[0]) {
-              setFormData((prev) => ({ ...prev, printerName: data.printers[0] }));
+              applySettingChanges({ printerName: data.printers[0] }, true);
               try {
                 window.localStorage.setItem('arka_terminal_printer', data.printers[0]);
               } catch {}
@@ -418,7 +442,7 @@ export default function SettingsScreen() {
           const names = printers.map((p: any) => p.name || p);
           setDetectedPrinters(names);
           if (names[0]) {
-            setFormData((prev) => ({ ...prev, printerName: names[0] }));
+            applySettingChanges({ printerName: names[0] }, true);
             try {
               window.localStorage.setItem('arka_terminal_printer', names[0]);
             } catch {}
@@ -745,8 +769,63 @@ pause
     type: 'success' | 'error';
     text: string;
   } | null>(null);
+  const [instantSyncStatus, setInstantSyncStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const fileInputRef = useRef<HTMLInputElement>(null);
   const lastLoadedSettingsSigRef = useRef<string>('');
+  const lastLocalEditMsRef = useRef<number>(0);
+  const pendingSettingsPatchRef = useRef<Record<string, any>>({});
+  const debouncedSettingsSyncTimerRef = useRef<any>(null);
+  const formDataRef = useRef<Partial<AppSettings>>({});
+  const settingsRef = useRef<AppSettings | undefined>(undefined);
+
+  useEffect(() => {
+    formDataRef.current = formData;
+  }, [formData]);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
+
+  useEffect(() => {
+    return () => {
+      if (debouncedSettingsSyncTimerRef.current) {
+        clearTimeout(debouncedSettingsSyncTimerRef.current);
+      }
+    };
+  }, []);
+
+  const computeSettingsSig = (s: any, bevs: QuickBeverageOption[], unit: string) => {
+    const bevSig = (bevs || [])
+      .map((b) => `${b.id || ''}:${b.name || ''}:${b.price ?? 0}:${b.color || ''}`)
+      .join('|');
+    return [
+      s?.id || 1,
+      unit,
+      s?.selfServicePricePerPerson ?? 0,
+      s?.restaurantName || '',
+      s?.phone || '',
+      s?.address || '',
+      s?.selfServiceTitle || '',
+      s?.defaultInvoiceMode || 'self_service',
+      Boolean(s?.lockSelfServiceMode ?? true),
+      Boolean(s?.taxEnabled),
+      s?.taxPercentage ?? 9,
+      Boolean(s?.requireCustomerPhone),
+      s?.printerName || '',
+      s?.printerPaperWidth || '80mm',
+      s?.autoPrintReceipt !== false,
+      Boolean(s?.hideCostPriceFromKitchen),
+      Boolean(s?.requireLoginOnStart),
+      Boolean(s?.autoBackupEnabled),
+      s?.autoBackupBeforeUpdate ?? true,
+      s?.autoBackupIntervalHours || 1,
+      s?.baleBotToken || '',
+      s?.baleChatId || '',
+      s?.telegramBotToken || '',
+      s?.telegramChatId || '',
+      bevSig,
+    ].join('::');
+  };
 
   useEffect(() => {
     if (settings) {
@@ -757,18 +836,18 @@ pause
         settings.selfServicePricePerPerson,
         (settings as any)._quickBeveragesCurrencySynced
       );
-      const bevSig = normalizedBevs
-        .map((b) => `${b.id || ''}:${b.name || ''}:${b.price ?? 0}:${b.color || ''}`)
-        .join('|');
-      const sig = `${settings.id || 1}_${currentUnit}_${settings.selfServicePricePerPerson ?? 0}_${settings.restaurantName || ''}_${bevSig}`;
-      if (sig !== lastLoadedSettingsSigRef.current) {
+      const sig = computeSettingsSig(settings, normalizedBevs, currentUnit);
+      const isEditingActively = Date.now() - lastLocalEditMsRef.current < 2500;
+      if (sig !== lastLoadedSettingsSigRef.current && !isEditingActively) {
         lastLoadedSettingsSigRef.current = sig;
-        setFormData({
+        const nextForm = {
           ...settings,
           currencyUnit: currentUnit,
           quickBeverages: normalizedBevs,
           _quickBeveragesCurrencySynced: true,
-        } as any);
+        } as any;
+        formDataRef.current = nextForm;
+        setFormData(nextForm);
       }
       if (wasNormalized && settings.id) {
         const nextTs = Math.max(Date.now(), (Number((settings as any)._updatedAtMs) || 0) + 5000);
@@ -789,18 +868,86 @@ pause
     setTimeout(() => setStatusMessage(null), 6000);
   };
 
-  const persistPartialSettings = async (partial: Record<string, any>) => {
-    if (!settings?.id) return;
+  const flushPendingSettingsToDexieAndServer = async (extraPatch?: Record<string, any>): Promise<boolean> => {
+    if (debouncedSettingsSyncTimerRef.current) {
+      clearTimeout(debouncedSettingsSyncTimerRef.current);
+      debouncedSettingsSyncTimerRef.current = null;
+    }
+    const activeSettings = settingsRef.current;
+    const patch = {
+      ...pendingSettingsPatchRef.current,
+      ...(extraPatch || {}),
+    };
+    pendingSettingsPatchRef.current = {};
+
+    const nextForm: Record<string, any> = {
+      ...(activeSettings || {}),
+      ...formDataRef.current,
+      ...patch,
+      _quickBeveragesCurrencySynced: true,
+    };
+
     const nextTs = Math.max(
       Date.now(),
-      (Number((settings as any)._updatedAtMs) || 0) + 5000,
-      (Number((formData as any)._updatedAtMs) || 0) + 5000
+      (Number((activeSettings as any)?._updatedAtMs) || 0) + 1000,
+      (Number(nextForm._updatedAtMs) || 0) + 1000
     );
-    await db.settings.update(settings.id, {
-      ...partial,
-      _quickBeveragesCurrencySynced: true,
-      _updatedAtMs: nextTs,
-    } as any);
+    nextForm._updatedAtMs = nextTs;
+    nextForm._isDefaultSeed = false;
+
+    const unit: 'toman' | 'rial' = nextForm.currencyUnit === 'rial' ? 'rial' : 'toman';
+    const bevs: QuickBeverageOption[] = Array.isArray(nextForm.quickBeverages) ? nextForm.quickBeverages : [];
+    lastLoadedSettingsSigRef.current = computeSettingsSig(nextForm, bevs, unit);
+    formDataRef.current = nextForm;
+
+    setInstantSyncStatus('saving');
+    try {
+      if (activeSettings?.id) {
+        await db.settings.update(activeSettings.id, {
+          ...patch,
+          _quickBeveragesCurrencySynced: true,
+          _updatedAtMs: nextTs,
+        } as any);
+      }
+      const synced = await pushSettingsFast(nextForm);
+      setInstantSyncStatus(synced ? 'saved' : 'error');
+      return synced;
+    } catch {
+      setInstantSyncStatus('error');
+      return false;
+    }
+  };
+
+  const applySettingChanges = (patch: Record<string, any>, immediateSync: boolean = false) => {
+    lastLocalEditMsRef.current = Date.now();
+    pendingSettingsPatchRef.current = {
+      ...pendingSettingsPatchRef.current,
+      ...patch,
+    };
+    const mergedNext = {
+      ...(settingsRef.current || {}),
+      ...formDataRef.current,
+      ...patch,
+    };
+    formDataRef.current = mergedNext;
+    setFormData((prev) => ({ ...prev, ...patch }));
+
+    if (immediateSync) {
+      void flushPendingSettingsToDexieAndServer();
+      return;
+    }
+
+    setInstantSyncStatus('saving');
+    if (debouncedSettingsSyncTimerRef.current) {
+      clearTimeout(debouncedSettingsSyncTimerRef.current);
+    }
+    debouncedSettingsSyncTimerRef.current = setTimeout(() => {
+      void flushPendingSettingsToDexieAndServer();
+    }, 300);
+  };
+
+  const persistPartialSettings = async (partial: Record<string, any>) => {
+    applySettingChanges(partial, false);
   };
 
   const handleCurrencyChange = async (unit: 'toman' | 'rial') => {
@@ -837,8 +984,8 @@ pause
           }));
 
     setGlobalCurrencyUnit(unit);
+    lastLocalEditMsRef.current = Date.now();
 
-    // Immediately reflect scaled unit, selfServicePricePerPerson, and quickBeverages in UI state
     const optimisticFormData = {
       ...formData,
       currencyUnit: unit,
@@ -846,10 +993,8 @@ pause
       quickBeverages: scaledBeverages,
       _quickBeveragesCurrencySynced: true,
     } as any;
-    const optimisticBevSig = scaledBeverages
-      .map((b) => `${b.id || ''}:${b.name || ''}:${b.price ?? 0}:${b.color || ''}`)
-      .join('|');
-    lastLoadedSettingsSigRef.current = `${settings?.id || 1}_${unit}_${scaledSelfServicePrice}_${optimisticFormData.restaurantName || ''}_${optimisticBevSig}`;
+    lastLoadedSettingsSigRef.current = computeSettingsSig(optimisticFormData, scaledBeverages, unit);
+    formDataRef.current = optimisticFormData;
     setFormData(optimisticFormData);
 
     let res = { converted: fromUnit !== unit, fromUnit, toUnit: unit };
@@ -873,27 +1018,28 @@ pause
 
     const updatedSettings = await db.settings.toCollection().first();
     if (updatedSettings) {
-      const currentUnit = updatedSettings.currencyUnit || unit;
+      const currentUnit: 'toman' | 'rial' = updatedSettings.currencyUnit === 'rial' ? 'rial' : unit;
       const finalBevs =
         updatedSettings.quickBeverages && updatedSettings.quickBeverages.length > 0
           ? updatedSettings.quickBeverages
           : scaledBeverages;
-      const finalBevSig = finalBevs
-        .map((b) => `${b.id || ''}:${b.name || ''}:${b.price ?? 0}:${b.color || ''}`)
-        .join('|');
-      lastLoadedSettingsSigRef.current = `${updatedSettings.id || 1}_${currentUnit}_${updatedSettings.selfServicePricePerPerson ?? scaledSelfServicePrice}_${updatedSettings.restaurantName || ''}_${finalBevSig}`;
-      setFormData({
+      lastLoadedSettingsSigRef.current = computeSettingsSig(updatedSettings, finalBevs, currentUnit);
+      const nextLoaded = {
         ...updatedSettings,
         currencyUnit: currentUnit,
         quickBeverages: finalBevs,
         _quickBeveragesCurrencySynced: true,
-      } as any);
+      } as any;
+      formDataRef.current = nextLoaded;
+      setFormData(nextLoaded);
     }
 
     try {
-      await pushToCentralServer(true);
+      if (res.converted) {
+        await pushToCentralServer(false);
+      }
       if (updatedSettings) {
-        await syncBackupToServer(updatedSettings, false);
+        await pushSettingsFast(updatedSettings as any);
       }
     } catch {
       // ignore if offline
@@ -915,18 +1061,26 @@ pause
 
   const handleSave = async () => {
     if (!settings?.id) return;
+    if (debouncedSettingsSyncTimerRef.current) {
+      clearTimeout(debouncedSettingsSyncTimerRef.current);
+      debouncedSettingsSyncTimerRef.current = null;
+    }
+    pendingSettingsPatchRef.current = {};
+    lastLocalEditMsRef.current = Date.now();
     setIsSaving(true);
-    setBulkMutationInProgress(true);
+    setInstantSyncStatus('saving');
+
+    let didTouchStockOrMenu = false;
     try {
-      if (formData.currencyUnit) {
-        setGlobalCurrencyUnit(formData.currencyUnit);
+      const currentForm = { ...formDataRef.current };
+      if (currentForm.currencyUnit) {
+        setGlobalCurrencyUnit(currentForm.currencyUnit);
       }
 
-      // Auto-sync raw materials stock items and matching menu items for all quick beverages
-      if (formData.quickBeverages && formData.quickBeverages.length > 0) {
+      if (currentForm.quickBeverages && currentForm.quickBeverages.length > 0) {
         const currentMaterials = await db.rawMaterials.toArray();
         const currentMenuItems = await db.menuItems.toArray();
-        for (const bev of formData.quickBeverages) {
+        for (const bev of currentForm.quickBeverages) {
           if (!bev.name?.trim()) continue;
           const matName = bev.name.replace(/ اضافه$/, '').trim();
           const exists = currentMaterials.some(
@@ -943,8 +1097,8 @@ pause
               lastPurchasePrice: autoCost,
               updatedAt: new Date(),
             });
+            didTouchStockOrMenu = true;
           }
-          // Sync price with any matching menu item so Menu Manager and Quick Beverages match
           const matchingMenu = currentMenuItems.find(
             (m) =>
               (bev.menuItemId && m.id === bev.menuItemId) ||
@@ -953,47 +1107,49 @@ pause
           );
           if (matchingMenu?.id && matchingMenu.price !== bev.price) {
             await db.menuItems.update(matchingMenu.id, { price: bev.price });
+            didTouchStockOrMenu = true;
           }
         }
       }
 
       const nextTs = Math.max(
         Date.now(),
-        (Number((settings as any)._updatedAtMs) || 0) + 5000,
-        (Number((formData as any)._updatedAtMs) || 0) + 5000
+        (Number((settings as any)._updatedAtMs) || 0) + 1000,
+        (Number((currentForm as any)._updatedAtMs) || 0) + 1000
       );
       const payloadToSave = {
-        ...formData,
+        ...currentForm,
         _quickBeveragesCurrencySynced: true,
         _updatedAtMs: nextTs,
       } as any;
 
-      const bevSig = (payloadToSave.quickBeverages || [])
-        .map((b: any) => `${b.id || ''}:${b.name || ''}:${b.price ?? 0}:${b.color || ''}`)
-        .join('|');
-      lastLoadedSettingsSigRef.current = `${settings.id}_${payloadToSave.currencyUnit || 'toman'}_${payloadToSave.selfServicePricePerPerson ?? 0}_${payloadToSave.restaurantName || ''}_${bevSig}`;
+      const unit: 'toman' | 'rial' = payloadToSave.currencyUnit === 'rial' ? 'rial' : 'toman';
+      lastLoadedSettingsSigRef.current = computeSettingsSig(payloadToSave, payloadToSave.quickBeverages || [], unit);
+      formDataRef.current = payloadToSave;
       await db.settings.update(settings.id, payloadToSave);
-    } finally {
-      setBulkMutationInProgress(false);
-    }
 
-    await pushToCentralServer(true);
-    await syncBackupToServer(formData, false);
-    setIsSaving(false);
-    showNotice(
-      'success',
-      'تنظیمات فروشگاه، واحد پول، دکمه‌های میانبر نوشیدنی و انبار کالا ذخیره و در سرور مرکزی همگام‌سازی شد.'
-    );
+      const fastOk = await pushSettingsFast(payloadToSave);
+      if (didTouchStockOrMenu) {
+        void pushToCentralServer(false);
+      }
+      setInstantSyncStatus(fastOk ? 'saved' : 'error');
+      showNotice(
+        fastOk ? 'success' : 'error',
+        fastOk
+          ? 'تمام تنظیمات فوراً ذخیره و با سرور مرکزی همگام‌سازی شد.'
+          : 'تنظیمات روی این دستگاه ذخیره شد ولی همگام‌سازی با سرور انجام نشد (بررسی اتصال).'
+      );
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   const handleTestAndSendBotBackup = async (customLabel?: string) => {
     if (!settings?.id) return;
-    const nextTs = Math.max(Date.now(), (Number((settings as any)._updatedAtMs) || 0) + 5000);
-    await db.settings.update(settings.id, { ...formData, _updatedAtMs: nextTs } as any);
-    await pushToCentralServer(true);
+    await flushPendingSettingsToDexieAndServer();
     setIsSendingBot(true);
     const res = await sendBackupToMessengers(
-      formData,
+      formDataRef.current,
       customLabel || 'تست و ارسال دستی از تنظیمات'
     );
     setIsSendingBot(false);
@@ -1155,10 +1311,9 @@ pause
     e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>
   ) => {
     const { name, value, type } = e.target;
-    setFormData({
-      ...formData,
-      [name]: type === 'number' ? Number(value) : value,
-    });
+    const nextVal = type === 'number' ? Number(value) : value;
+    const isSelect = e.target.tagName === 'SELECT';
+    applySettingChanges({ [name]: nextVal }, isSelect);
   };
 
   // --- User Management Handlers ---
@@ -1264,7 +1419,7 @@ pause
         showNotice('success', `کاربر جدید «${cleanName}» با سطح دسترسی انتخاب‌شده ایجاد شد.`);
       }
       resetUserForm();
-      await pushToCentralServer(true);
+      await pushToCentralServer(false);
       await syncBackupToServer(formData);
     } catch (err) {
       showNotice('error', 'خطا در ذخیره اطلاعات کاربر.');
@@ -1308,7 +1463,7 @@ pause
       {/* Prominent Header + Full-Width 4-Column Tab Switcher */}
       <div className="bg-white border-b border-slate-200 px-3 sm:px-6 py-3 sm:py-4 shrink-0 shadow-2xs">
         <div className="max-w-5xl mx-auto flex flex-col gap-3">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div>
               <h1 className="text-base sm:text-xl font-extrabold text-slate-900">
                 تنظیمات سیستم، دسترسی کاربران، بکاپ و شبکه
@@ -1316,6 +1471,36 @@ pause
               <p className="hidden sm:block text-xs text-slate-500 mt-0.5">
                 جهت جابجایی بین بخش‌های مختلف تنظیمات، یکی از ۴ کارت زیر را انتخاب نمایید:
               </p>
+            </div>
+            <div
+              className={`self-start sm:self-auto px-3 py-1.5 rounded-xl border text-[11px] font-extrabold flex items-center gap-1.5 shrink-0 transition ${
+                instantSyncStatus === 'saving'
+                  ? 'bg-amber-50 border-amber-200 text-amber-800'
+                  : instantSyncStatus === 'saved'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : instantSyncStatus === 'error'
+                  ? 'bg-rose-50 border-rose-200 text-rose-800'
+                  : 'bg-slate-50 border-slate-200 text-slate-600'
+              }`}
+            >
+              {instantSyncStatus === 'saving' ? (
+                <RefreshCw size={13} className="animate-spin" />
+              ) : instantSyncStatus === 'saved' ? (
+                <CheckCircle2 size={13} />
+              ) : instantSyncStatus === 'error' ? (
+                <AlertTriangle size={13} />
+              ) : (
+                <Sparkles size={13} className="text-emerald-600" />
+              )}
+              <span>
+                {instantSyncStatus === 'saving'
+                  ? 'در حال اعمال و همگام‌سازی فوری...'
+                  : instantSyncStatus === 'saved'
+                  ? 'تغییرات درجا ذخیره و همگام شد'
+                  : instantSyncStatus === 'error'
+                  ? 'ذخیره محلی انجام شد (در انتظار سرور)'
+                  : 'ذخیره و همگام‌سازی آنی فعال'}
+              </span>
             </div>
           </div>
 
@@ -1915,7 +2100,7 @@ pause
                     </div>
 
                     <div className="text-[11px] text-slate-600 font-mono" dir="ltr">
-                      آدرس کامل: <strong className="text-blue-900">http://{clientHostInput.trim()}:{clientPortInput.trim()}</strong>
+                      آدرس کامل: <strong className="text-blue-900">{buildClientTargetUrl() || '---'}</strong>
                     </div>
                   </div>
 
@@ -1988,7 +2173,7 @@ pause
                             key={p}
                             type="button"
                             onClick={() => {
-                              setFormData((prev) => ({ ...prev, printerName: p }));
+                              applySettingChanges({ printerName: p }, true);
                               try {
                                 window.localStorage.setItem('arka_terminal_printer', p);
                               } catch {}
@@ -2206,10 +2391,7 @@ pause
                         <button
                           type="button"
                           onClick={() =>
-                            setFormData({
-                              ...formData,
-                              defaultInvoiceMode: 'self_service',
-                            })
+                            applySettingChanges({ defaultInvoiceMode: 'self_service' }, true)
                           }
                           className={`py-2 px-3 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer ${
                             (formData.defaultInvoiceMode || 'self_service') === 'self_service'
@@ -2223,10 +2405,7 @@ pause
                         <button
                           type="button"
                           onClick={() =>
-                            setFormData({
-                              ...formData,
-                              defaultInvoiceMode: 'standard',
-                            })
+                            applySettingChanges({ defaultInvoiceMode: 'standard' }, true)
                           }
                           className={`py-2 px-3 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer ${
                             formData.defaultInvoiceMode === 'standard'
@@ -2246,7 +2425,7 @@ pause
                           type="checkbox"
                           checked={formData.lockSelfServiceMode ?? true}
                           onChange={(e) =>
-                            setFormData({ ...formData, lockSelfServiceMode: e.target.checked })
+                            applySettingChanges({ lockSelfServiceMode: e.target.checked }, true)
                           }
                           className="w-4 h-4 accent-teal-600"
                         />
@@ -2271,8 +2450,7 @@ pause
                         key={`ss-price-${formData.currencyUnit || 'toman'}`}
                         value={formData.selfServicePricePerPerson ?? 0}
                         onValueChange={(val) => {
-                          setFormData({ ...formData, selfServicePricePerPerson: val });
-                          persistPartialSettings({ selfServicePricePerPerson: val });
+                          applySettingChanges({ selfServicePricePerPerson: val }, false);
                         }}
                         className="w-full px-3 py-2 rounded-xl border border-slate-300 font-mono font-bold text-left"
                       />
@@ -2319,8 +2497,7 @@ pause
                             isActive: true,
                           };
                           const updatedList = [...currentList, newBev];
-                          setFormData({ ...formData, quickBeverages: updatedList });
-                          persistPartialSettings({ quickBeverages: updatedList });
+                          applySettingChanges({ quickBeverages: updatedList }, true);
                         }}
                         className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-extrabold flex items-center gap-1.5 shadow-xs transition cursor-pointer shrink-0"
                       >
@@ -2350,8 +2527,7 @@ pause
                                     : getDefaultQuickBeverages(formData.currencyUnit || 'toman')),
                                 ];
                                 currentList[idx] = { ...currentList[idx], name: val };
-                                setFormData({ ...formData, quickBeverages: currentList });
-                                persistPartialSettings({ quickBeverages: currentList });
+                                applySettingChanges({ quickBeverages: currentList }, false);
                               }}
                               className="px-2.5 py-1 bg-white border border-slate-300 rounded-xl text-xs font-extrabold text-slate-900 w-full focus:outline-hidden focus:border-blue-500"
                               placeholder="نام نوشیدنی (مثلاً نوشابه)"
@@ -2366,8 +2542,7 @@ pause
                                     : getDefaultQuickBeverages(formData.currencyUnit || 'toman')),
                                 ];
                                 currentList.splice(idx, 1);
-                                setFormData({ ...formData, quickBeverages: currentList });
-                                persistPartialSettings({ quickBeverages: currentList });
+                                applySettingChanges({ quickBeverages: currentList }, true);
                               }}
                               className="p-1.5 rounded-xl text-rose-500 hover:bg-rose-100 hover:text-rose-700 transition cursor-pointer shrink-0"
                               title="حذف این نوشیدنی"
@@ -2391,8 +2566,7 @@ pause
                                       : getDefaultQuickBeverages(formData.currencyUnit || 'toman')),
                                   ];
                                   currentList[idx] = { ...currentList[idx], price: val };
-                                  setFormData({ ...formData, quickBeverages: currentList });
-                                  persistPartialSettings({ quickBeverages: currentList });
+                                  applySettingChanges({ quickBeverages: currentList }, false);
                                 }}
                                 className="w-full px-2 py-1 rounded-xl border border-slate-300 font-mono text-xs font-bold text-left bg-white"
                               />
@@ -2412,8 +2586,7 @@ pause
                                       : getDefaultQuickBeverages(formData.currencyUnit || 'toman')),
                                   ];
                                   currentList[idx] = { ...currentList[idx], color: val };
-                                  setFormData({ ...formData, quickBeverages: currentList });
-                                  persistPartialSettings({ quickBeverages: currentList });
+                                  applySettingChanges({ quickBeverages: currentList }, true);
                                 }}
                                 className="w-full px-2 py-1 rounded-xl border border-slate-300 text-xs font-bold bg-white"
                               >
@@ -2442,7 +2615,7 @@ pause
                         type="checkbox"
                         checked={formData.taxEnabled || false}
                         onChange={(e) =>
-                          setFormData({ ...formData, taxEnabled: e.target.checked })
+                          applySettingChanges({ taxEnabled: e.target.checked }, true)
                         }
                         className="w-4 h-4 accent-blue-600"
                       />
@@ -2452,7 +2625,7 @@ pause
                       <FormattedNumberInput
                         value={formData.taxPercentage ?? 9}
                         onValueChange={(val) =>
-                          setFormData({ ...formData, taxPercentage: val })
+                          applySettingChanges({ taxPercentage: val }, false)
                         }
                         className="w-14 px-2 py-1 border border-slate-300 rounded-lg font-mono text-center bg-white"
                       />
@@ -2466,7 +2639,7 @@ pause
                         type="checkbox"
                         checked={formData.requireCustomerPhone || false}
                         onChange={(e) =>
-                          setFormData({ ...formData, requireCustomerPhone: e.target.checked })
+                          applySettingChanges({ requireCustomerPhone: e.target.checked }, true)
                         }
                         className="w-4 h-4 accent-blue-600"
                       />
@@ -2621,7 +2794,7 @@ pause
                           <select
                             onChange={(e) => {
                               if (e.target.value) {
-                                setFormData((prev) => ({ ...prev, printerName: e.target.value }));
+                                applySettingChanges({ printerName: e.target.value }, true);
                                 try {
                                   window.localStorage.setItem('arka_terminal_printer', e.target.value);
                                 } catch {}
@@ -2650,7 +2823,7 @@ pause
                                 key={p}
                                 type="button"
                                 onClick={() => {
-                                  setFormData((prev) => ({ ...prev, printerName: p }));
+                                  applySettingChanges({ printerName: p }, true);
                                   try {
                                     window.localStorage.setItem('arka_terminal_printer', p);
                                   } catch {}
@@ -2693,7 +2866,7 @@ pause
                           type="checkbox"
                           checked={formData.autoPrintReceipt !== false}
                           onChange={(e) =>
-                            setFormData({ ...formData, autoPrintReceipt: e.target.checked })
+                            applySettingChanges({ autoPrintReceipt: e.target.checked }, true)
                           }
                           className="w-4 h-4 accent-blue-600 rounded"
                         />
@@ -2725,7 +2898,7 @@ pause
                         type="checkbox"
                         checked={formData.hideCostPriceFromKitchen || false}
                         onChange={(e) =>
-                          setFormData({ ...formData, hideCostPriceFromKitchen: e.target.checked })
+                          applySettingChanges({ hideCostPriceFromKitchen: e.target.checked }, true)
                         }
                         className="w-5 h-5 accent-amber-600 rounded cursor-pointer"
                       />
@@ -2814,17 +2987,14 @@ pause
                   <input
                     type="checkbox"
                     checked={formData.requireLoginOnStart || false}
-                    onChange={async (e) => {
+                    onChange={(e) => {
                       const checked = e.target.checked;
-                      setFormData({ ...formData, requireLoginOnStart: checked });
-                      if (settings?.id) {
-                        await db.settings.update(settings.id, { requireLoginOnStart: checked });
-                      }
+                      applySettingChanges({ requireLoginOnStart: checked }, true);
                       showNotice(
                         'success',
                         checked
-                          ? 'قفل ورود در ابتدای باز شدن برنامه فعال شد.'
-                          : 'قفل ورود ابتدای برنامه غیرفعال شد (امکان تغییر کاربر از منوی کناری فعال است).'
+                          ? 'قفل ورود در ابتدای باز شدن برنامه فعال و با سرور مرکزی همگام شد.'
+                          : 'قفل ورود ابتدای برنامه غیرفعال و با سرور مرکزی همگام شد.'
                       );
                     }}
                     className="w-4 h-4 accent-teal-600"
@@ -3123,7 +3293,7 @@ pause
                         type="checkbox"
                         checked={formData.autoBackupEnabled || false}
                         onChange={(e) =>
-                          setFormData({ ...formData, autoBackupEnabled: e.target.checked })
+                          applySettingChanges({ autoBackupEnabled: e.target.checked }, true)
                         }
                         className="w-4 h-4 accent-indigo-600"
                       />
@@ -3137,7 +3307,7 @@ pause
                         type="checkbox"
                         checked={formData.autoBackupBeforeUpdate ?? true}
                         onChange={(e) =>
-                          setFormData({ ...formData, autoBackupBeforeUpdate: e.target.checked })
+                          applySettingChanges({ autoBackupBeforeUpdate: e.target.checked }, true)
                         }
                         className="w-4 h-4 accent-emerald-600"
                       />
@@ -3226,8 +3396,13 @@ pause
                     <span className="font-bold text-slate-700">فاصله زمانی ارسال خودکار:</span>
                     <select
                       name="autoBackupIntervalHours"
-                      value={formData.autoBackupIntervalHours || 1}
-                      onChange={handleChange}
+                      value={Number(formData.autoBackupIntervalHours) || 1}
+                      onChange={(e) =>
+                        applySettingChanges(
+                          { autoBackupIntervalHours: Number(e.target.value) || 1 },
+                          true
+                        )
+                      }
                       className="px-3 py-1.5 bg-white border border-slate-300 rounded-lg font-bold"
                     >
                       <option value={1}>هر ۱ ساعت یک‌بار (پیشنهادی)</option>

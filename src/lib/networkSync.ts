@@ -24,6 +24,20 @@ async function buildAuthHeaders(extra: Record<string, string> = {}): Promise<Rec
   return headers;
 }
 
+async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  timeoutMs: number = 8000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export interface SyncState {
   isOnline: boolean;
   isSyncing: boolean;
@@ -565,6 +579,8 @@ let syncDebounceTimer: any = null;
 let pollTimer: any = null;
 let isInitialized = false;
 let crossTabChannel: BroadcastChannel | null = null;
+let lastObservedAppBuildId = '';
+let hasTriggeredBuildReload = false;
 
 export function setBulkMutationInProgress(active: boolean) {
   isBulkMutationInProgress = active;
@@ -824,26 +840,26 @@ async function checkServerRevision() {
   }
 
   try {
-    let res = await fetch(`${baseUrl}/api/db/version`, {
+    let res = await fetchWithTimeout(`${baseUrl}/api/db/version`, {
       method: 'GET',
       headers: {
         Accept: 'application/json',
         Authorization: `Bearer ${token}`,
       },
       cache: 'no-store',
-    });
+    }, 5000);
 
     if (res.status === 401) {
       const refreshed = await tryRefreshTerminalSessionIfAllowed(baseUrl);
       if (!refreshed) return;
-      res = await fetch(`${baseUrl}/api/db/version`, {
+      res = await fetchWithTimeout(`${baseUrl}/api/db/version`, {
         method: 'GET',
         headers: {
           Accept: 'application/json',
           Authorization: `Bearer ${refreshed}`,
         },
         cache: 'no-store',
-      });
+      }, 5000);
       if (res.status === 401) return;
     }
 
@@ -858,6 +874,29 @@ async function checkServerRevision() {
     const info = await res.json();
     currentSyncState.isOnline = true;
     updateServerTimeOffset(info.serverTimeMs || info.lastModified);
+
+    if (info.appBuildId && typeof info.appBuildId === 'string') {
+      if (!lastObservedAppBuildId) {
+        lastObservedAppBuildId = info.appBuildId;
+      } else if (info.appBuildId !== lastObservedAppBuildId) {
+        lastObservedAppBuildId = info.appBuildId;
+        if (!hasTriggeredBuildReload && !isPushInFlight && !hasPendingPush && typeof window !== 'undefined') {
+          const reloadKey = `arka_sw_build_reloaded_${info.appBuildId}`;
+          let alreadyReloaded = false;
+          try {
+            alreadyReloaded = window.sessionStorage.getItem(reloadKey) === '1';
+          } catch {}
+          if (!alreadyReloaded) {
+            hasTriggeredBuildReload = true;
+            try {
+              window.sessionStorage.setItem(reloadKey, '1');
+            } catch {}
+            clearCacheAndHardReload();
+            return;
+          }
+        }
+      }
+    }
 
     if (info.rev !== undefined && Number(info.rev) !== currentSyncState.localRevision) {
       // Server has changes from another cashier/terminal! Pull now!
@@ -1229,26 +1268,26 @@ export async function pullFromCentralServer(isStartup: boolean = false): Promise
   notifyListeners();
 
   try {
-    let res = await fetch(`${baseUrl}/api/db/state`, {
+    let res = await fetchWithTimeout(`${baseUrl}/api/db/state`, {
       method: 'GET',
       headers: {
         Accept: 'application/json',
         Authorization: `Bearer ${token}`,
       },
       cache: 'no-store',
-    });
+    }, 15000);
 
     if (res.status === 401) {
       const refreshed = await tryRefreshTerminalSessionIfAllowed(baseUrl);
       if (refreshed) {
-        res = await fetch(`${baseUrl}/api/db/state`, {
+        res = await fetchWithTimeout(`${baseUrl}/api/db/state`, {
           method: 'GET',
           headers: {
             Accept: 'application/json',
             Authorization: `Bearer ${refreshed}`,
           },
           cache: 'no-store',
-        });
+        }, 15000);
       }
     }
 
@@ -1579,6 +1618,93 @@ export async function pushToCentralServer(isInitialSeed: boolean = false): Promi
 }
 
 /**
+ * Fast <1 KB settings push directly to POST /api/db/settings so setting changes apply immediately (<50ms)
+ * without uploading/downloading the full ~5MB database. Falls back to pushToCentralServer if server lacks the route.
+ */
+export async function pushSettingsFast(settingsObj: Record<string, any>): Promise<boolean> {
+  if (!settingsObj || typeof settingsObj !== 'object') return false;
+  if (syncDebounceTimer) {
+    clearTimeout(syncDebounceTimer);
+    syncDebounceTimer = null;
+  }
+
+  const baseUrl = resolveEffectiveServerUrl();
+  let token = await getAuthToken();
+  if (!token) {
+    token = await tryRefreshTerminalSessionIfAllowed(baseUrl);
+  }
+  if (!token) {
+    hasPendingPush = true;
+    dirtyTables.add('settings');
+    savePersistedDirtyState();
+    return false;
+  }
+
+  try {
+    const res = await fetchWithTimeout(
+      `${baseUrl}/api/db/settings`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          settings: settingsObj,
+          clientRevision: currentSyncState.localRevision,
+        }),
+      },
+      6000
+    );
+
+    if (res.status === 404) {
+      return await pushToCentralServer(false);
+    }
+
+    if (res.status === 409) {
+      await pullFromCentralServer(false);
+      return false;
+    }
+
+    if (!res.ok) {
+      throw new Error(`خطای سرور: ${res.status}`);
+    }
+
+    const result = await res.json();
+    updateServerTimeOffset(result.serverTimeMs);
+
+    const nextRev = Number(result.rev) || currentSyncState.localRevision + 1;
+    currentSyncState.localRevision = nextRev;
+    currentSyncState.serverRevision = nextRev;
+    currentSyncState.lastSyncTime = new Date();
+    currentSyncState.lastError = null;
+    currentSyncState.isOnline = true;
+
+    delete dirtyRecordKeys['settings'];
+    dirtyTables.delete('settings');
+    if (dirtyTables.size === 0 && Object.keys(dirtyRecordKeys).length === 0) {
+      hasPendingPush = false;
+      lastSuccessfulPushMs = getNetworkNow();
+    }
+    savePersistedDirtyState();
+
+    try {
+      crossTabChannel?.postMessage({ type: 'DB_UPDATED', rev: nextRev });
+    } catch {}
+    notifyListeners();
+    return true;
+  } catch (err: any) {
+    hasPendingPush = true;
+    dirtyTables.add('settings');
+    savePersistedDirtyState();
+    currentSyncState.lastError = err?.message || 'عدم ارسال تنظیمات به سرور مرکزی';
+    notifyListeners();
+    return false;
+  }
+}
+
+/**
  * Triggers a fast debounced push (180ms) to central server whenever a local user creates,
  * edits, or deletes any record.
  */
@@ -1789,31 +1915,45 @@ export async function fetchServerNetworkInfo(customUrl?: string): Promise<{
   if (customUrl) {
     candidates.push(customUrl.trim().replace(/\/+$/, ''));
   } else {
-    // If running in browser (e.g. Linux server or web client), check window.location.origin FIRST!
-    if (!isTauri && typeof window !== 'undefined' && window.location.origin && !window.location.origin.startsWith('tauri:')) {
-      candidates.push(window.location.origin.replace(/\/+$/, ''));
+    const origin =
+      typeof window !== 'undefined' && window.location.origin && !window.location.origin.startsWith('tauri:')
+        ? window.location.origin.replace(/\/+$/, '')
+        : '';
+
+    // If running in browser (e.g. Linux server or web client), check window.location.origin FIRST and skip slow localhost fallbacks
+    if (!isTauri && origin) {
+      candidates.push(origin);
     }
     if (currentSyncState.serverUrl && !currentSyncState.serverUrl.startsWith('tauri:')) {
-      candidates.push(currentSyncState.serverUrl.trim().replace(/\/+$/, ''));
+      const sUrl = currentSyncState.serverUrl.trim().replace(/\/+$/, '');
+      if (isTauri || (!sUrl.includes('localhost') && !sUrl.includes('127.0.0.1')) || origin.includes('localhost') || origin.includes('127.0.0.1')) {
+        candidates.push(sUrl);
+      }
     }
     const saved = typeof window !== 'undefined' ? window.localStorage.getItem('arka_server_url') : null;
     if (saved && !saved.startsWith('tauri:')) {
-      candidates.push(saved.trim().replace(/\/+$/, ''));
+      const savedClean = saved.trim().replace(/\/+$/, '');
+      if (isTauri || (!savedClean.includes('localhost') && !savedClean.includes('127.0.0.1')) || origin.includes('localhost') || origin.includes('127.0.0.1')) {
+        candidates.push(savedClean);
+      }
     }
-    const savedPort = (typeof window !== 'undefined' && window.localStorage.getItem('arka_server_port')) || '4040';
-    candidates.push(`http://127.0.0.1:${savedPort}`);
-    candidates.push('http://127.0.0.1:4040');
-    candidates.push('http://localhost:4040');
-    candidates.push('http://127.0.0.1:80');
-    candidates.push('http://127.0.0.1:3000');
+    if (isTauri) {
+      const savedPort = (typeof window !== 'undefined' && window.localStorage.getItem('arka_server_port')) || '4040';
+      candidates.push(`http://127.0.0.1:${savedPort}`);
+      candidates.push('http://127.0.0.1:4040');
+      candidates.push('http://localhost:4040');
+      candidates.push('http://127.0.0.1:80');
+      candidates.push('http://127.0.0.1:3000');
+    }
   }
 
   const uniqueCandidates = Array.from(new Set(candidates)).filter(Boolean);
+  const probeTimeoutMs = isTauri ? 800 : 1200;
 
   for (const target of uniqueCandidates) {
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 1800);
+      const timeoutId = setTimeout(() => controller.abort(), probeTimeoutMs);
       const headers = await buildAuthHeaders({ Accept: 'application/json' });
       const res = await fetch(`${target}/api/network/info`, {
         method: 'GET',

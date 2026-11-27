@@ -823,6 +823,8 @@ export async function sendBackupToMessengers(
     token: string,
     chatId: string
   ) => {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 28000);
     try {
       const proxyRes = await fetch(`${resolveBackupApiBaseUrl()}/api/send-bot-backup`, {
         method: 'POST',
@@ -836,6 +838,7 @@ export async function sendBackupToMessengers(
           chatId: chatId.trim(),
           triggerLabel,
         }),
+        signal: controller.signal,
       });
 
       const proxyData = await proxyRes.json().catch(() => null);
@@ -852,18 +855,25 @@ export async function sendBackupToMessengers(
           `⚠️ ${platformName}: ${proxyData?.error || `خطا در ارسال بکاپ PostgreSQL از سرور (کد ${proxyRes.status})`}`
         );
       }
-    } catch {
-      results.push(`⚠️ خطا در ارتباط با سرور برای ارسال بکاپ PostgreSQL به ${platformName}.`);
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        results.push(`⚠️ ارسال به ربات ${platformName} به دلیل کندی یا مسدودی اینترنت بیش از حد طول کشید (Timeout).`);
+      } else {
+        results.push(`⚠️ خطا در ارتباط با سرور برای ارسال بکاپ PostgreSQL به ${platformName}.`);
+      }
+    } finally {
+      clearTimeout(timeoutId);
     }
   };
 
+  const botTasks: Array<Promise<void>> = [];
   if (hasBale) {
-    await sendToBotApi('بله (Bale)', 'bale', settings.baleBotToken!, settings.baleChatId!);
+    botTasks.push(sendToBotApi('بله (Bale)', 'bale', settings.baleBotToken!, settings.baleChatId!));
   }
-
   if (hasTelegram) {
-    await sendToBotApi('تلگرام (Telegram)', 'telegram', settings.telegramBotToken!, settings.telegramChatId!);
+    botTasks.push(sendToBotApi('تلگرام (Telegram)', 'telegram', settings.telegramBotToken!, settings.telegramChatId!));
   }
+  await Promise.all(botTasks);
 
   const currentSettings = await db.settings.toCollection().first();
   if (currentSettings?.id) {

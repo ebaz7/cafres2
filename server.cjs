@@ -321,6 +321,13 @@ function generatePostgresSqlDumpCjs(dataObj, revNum) {
 
 function sendBotMessageNode(token, chatId, caption, fileName, fileContent, hostDomain, contentType = 'application/sql; charset=utf-8') {
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+
     const boundary = '----WebKitFormBoundary' + Math.random().toString(36).substring(2);
     const host = hostDomain.replace(/^https?:\/\//, '').replace(/\/.*$/, '');
     const safeName = path.basename(String(fileName || 'arka_pg_backup.sql')).replace(/\.json$/i, '.sql');
@@ -338,8 +345,9 @@ function sendBotMessageNode(token, chatId, caption, fileName, fileContent, hostD
       {
         hostname: host,
         port: 443,
-        path: `/bot${token}/sendDocument`,
+        path: `/bot${encodeURIComponent(String(token).trim())}/sendDocument`,
         method: 'POST',
+        timeout: 25000,
         headers: {
           'Content-Type': `multipart/form-data; boundary=${boundary}`,
           'Content-Length': contentLength,
@@ -352,23 +360,27 @@ function sendBotMessageNode(token, chatId, caption, fileName, fileContent, hostD
           try {
             const parsed = JSON.parse(resData || '{}');
             if (parsed.ok) {
-              resolve({ ok: true });
+              finish({ ok: true });
             } else {
               let errText = parsed.description || `کد ${res.statusCode}`;
               if (errText.includes('chat not found') || errText.includes('blocked') || errText.includes('deactivated')) {
                 errText = `کاربر/ادمین با شناسه چت (${chatId}) هنوز ربات را استارت نکرده است. لطفاً در بله به ربات پیام دهید و دکمه /start را بزنید.`;
               }
-              resolve({ ok: false, error: errText });
+              finish({ ok: false, error: errText });
             }
           } catch {
-            resolve({ ok: false, error: `پاسخ نامعتبر از سرور (کد ${res.statusCode})` });
+            finish({ ok: false, error: `پاسخ نامعتبر از سرور (کد ${res.statusCode})` });
           }
         });
       }
     );
 
+    req.setTimeout(25000, () => {
+      req.destroy(new Error('اتصال به سرور پیام‌رسان بیش از حد طول کشید (Timeout)'));
+    });
+
     req.on('error', (e) => {
-      resolve({ ok: false, error: `خطای شبکه‌ای: ${e.message}` });
+      finish({ ok: false, error: `خطای شبکه‌ای: ${e.message}` });
     });
 
     req.write(bodyHead);
@@ -376,6 +388,168 @@ function sendBotMessageNode(token, chatId, caption, fileName, fileContent, hostD
     req.write(bodyTail);
     req.end();
   });
+}
+
+let isAutoBackupRunningCjs = false;
+let lastAutoBackupFailCooldownMsCjs = 0;
+
+function readAutoBackupLastSentMsCjs() {
+  try {
+    const file = path.join(DATA_DIR, 'auto_backup_state.json');
+    if (fs.existsSync(file)) {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const ms = Number(parsed && parsed.lastSentMs) || 0;
+      return Number.isFinite(ms) ? ms : 0;
+    }
+  } catch {}
+  return 0;
+}
+
+function writeAutoBackupLastSentMsCjs(ms) {
+  try {
+    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(path.join(DATA_DIR, 'auto_backup_state.json'), JSON.stringify({ lastSentMs: ms }), 'utf8');
+  } catch {}
+}
+
+function writeBotConfigEnvCjs(s) {
+  if (!s || typeof s !== 'object') return;
+  try {
+    const envLines = [
+      `RESTAURANT_NAME="${String(s.restaurantName || 'Arka').replace(/"/g, '')}"`,
+      `BALE_BOT_TOKEN="${String(s.baleBotToken || '').trim()}"`,
+      `BALE_CHAT_ID="${String(s.baleChatId || '').trim()}"`,
+      `TELEGRAM_BOT_TOKEN="${String(s.telegramBotToken || '').trim()}"`,
+      `TELEGRAM_CHAT_ID="${String(s.telegramChatId || '').trim()}"`,
+    ];
+    fs.writeFileSync(path.join(DATA_DIR, 'bot_config.env'), envLines.join('\n') + '\n', 'utf8');
+  } catch {}
+}
+
+async function runScheduledPostgresAutoBackupCjs(forceIntervalBypass = false) {
+  if (isAutoBackupRunningCjs) {
+    return { executed: false, reason: 'already_running' };
+  }
+  isAutoBackupRunningCjs = true;
+  try {
+    const dataObj = readDbObjectSafeCjs();
+    const s = dataObj && Array.isArray(dataObj.settings) ? dataObj.settings[0] : null;
+    if (!dataObj || !s || !s.autoBackupEnabled) {
+      return { executed: false, reason: 'disabled' };
+    }
+
+    const intervalHours = Math.max(1, Number(s.autoBackupIntervalHours) || 1);
+    const intervalMs = intervalHours * 3600 * 1000;
+    const nowMs = Date.now();
+    const lastSentMs = readAutoBackupLastSentMsCjs();
+
+    if (!forceIntervalBypass) {
+      if (lastSentMs > 0 && nowMs - lastSentMs < intervalMs - 60000) {
+        return { executed: false, reason: 'interval_not_elapsed' };
+      }
+      if (lastAutoBackupFailCooldownMsCjs > 0 && nowMs - lastAutoBackupFailCooldownMsCjs < 5 * 60 * 1000) {
+        return { executed: false, reason: 'retry_cooldown' };
+      }
+    }
+
+    const sqlDump = generatePostgresSqlDumpCjs(dataObj, currentRev);
+    try { fs.writeFileSync(path.join(DATA_DIR, 'latest_pg_backup.sql'), sqlDump, 'utf8'); } catch {}
+    triggerServerSideAutoBackup(`auto_${intervalHours}h`);
+
+    const pad = (n) => String(n).padStart(2, '0');
+    const now = new Date();
+    const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}`;
+    const fileName = `arka_pg_backup_${stamp}.sql`;
+    const counts = getBackupCountsCjs(dataObj);
+    const nowStr = now.toLocaleString('fa-IR');
+    const caption =
+      `🐘 فایل پشتیبان جامع PostgreSQL آرکا سیستم\n` +
+      `🏢 نام مجموعه: ${(s && s.restaurantName) || 'آرکا'}\n` +
+      `⏰ زمان بکاپ: ${nowStr}\n` +
+      `🔔 نوع ارسال: ارسال خودکار (${intervalHours} ساعته)\n` +
+      `🧾 فاکتورها: ${counts.orders} | 📒 اسناد حسابداری: ${counts.journalVouchers}\n` +
+      `📦 تراکنش انبار: ${counts.inventoryTransactions} | 🧮 بستن صندوق: ${counts.cashClosures}\n` +
+      `🍽️ اقلام منو: ${counts.menuItems} | 🏦 بانک‌ها: ${counts.bankAccounts} | 👤 کاربران: ${counts.appUsers}\n` +
+      `🔖 نسخه دیتابیس: v${currentRev}`;
+
+    const hasBale = Boolean(s.baleBotToken && String(s.baleBotToken).trim() && s.baleChatId && String(s.baleChatId).trim());
+    const hasTelegram = Boolean(s.telegramBotToken && String(s.telegramBotToken).trim() && s.telegramChatId && String(s.telegramChatId).trim());
+
+    const results = [];
+    let anyBotSuccess = false;
+    const tasks = [];
+
+    if (hasBale) {
+      tasks.push(
+        sendBotMessageNode(
+          String(s.baleBotToken).trim(),
+          String(s.baleChatId).trim(),
+          caption,
+          fileName,
+          sqlDump,
+          'https://tapi.bale.ai',
+          'application/sql; charset=utf-8'
+        ).then((r) => {
+          if (r.ok) anyBotSuccess = true;
+          results.push(r.ok ? '✅ بکاپ SQL به بله ارسال شد' : `⚠️ بله: ${r.error}`);
+        })
+      );
+    }
+
+    if (hasTelegram) {
+      tasks.push(
+        sendBotMessageNode(
+          String(s.telegramBotToken).trim(),
+          String(s.telegramChatId).trim(),
+          caption,
+          fileName,
+          sqlDump,
+          'https://api.telegram.org',
+          'application/sql; charset=utf-8'
+        ).then((r) => {
+          if (r.ok) anyBotSuccess = true;
+          results.push(r.ok ? '✅ بکاپ SQL به تلگرام ارسال شد' : `⚠️ تلگرام: ${r.error}`);
+        })
+      );
+    }
+
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    } else {
+      results.push('💾 بکاپ خودکار SQL روی سرور ذخیره شد.');
+    }
+
+    if (!hasBale && !hasTelegram) {
+      writeAutoBackupLastSentMsCjs(nowMs);
+      lastAutoBackupFailCooldownMsCjs = 0;
+    } else if (anyBotSuccess) {
+      writeAutoBackupLastSentMsCjs(nowMs);
+      lastAutoBackupFailCooldownMsCjs = 0;
+    } else {
+      lastAutoBackupFailCooldownMsCjs = nowMs;
+    }
+
+    try {
+      const latestData = readDbObjectSafeCjs();
+      if (latestData && Array.isArray(latestData.settings) && latestData.settings[0]) {
+        latestData.settings[0].lastAutoBackupAt = nowStr;
+        latestData.settings[0].lastAutoBackupStatus = results.join(' | ');
+        latestData.settings[0]._updatedAtMs = Math.max(nowMs, (Number(latestData.settings[0]._updatedAtMs) || 0) + 1);
+        const tmpFile = DB_FILE + '.tmp';
+        fs.writeFileSync(tmpFile, JSON.stringify(latestData), 'utf8');
+        fs.renameSync(tmpFile, DB_FILE);
+        currentRev += 1;
+      }
+    } catch {}
+
+    console.log(`[✔] Auto-backup check (${intervalHours}h): ${results.join(' | ')}`);
+    return { executed: true, anyBotSuccess, messages: results };
+  } catch (err) {
+    console.warn('Scheduled CJS auto-backup error:', err && err.message);
+    return { executed: false, reason: (err && err.message) || 'error' };
+  } finally {
+    isAutoBackupRunningCjs = false;
+  }
 }
 
 function fnvFallbackHex(str) {
@@ -1498,6 +1672,40 @@ function getBackupCountsCjs(dataObj) {
   };
 }
 
+let cachedDistBuildId = '';
+let cachedDistBuildIdCheckedAt = 0;
+function getDistBuildIdCjs() {
+  const now = Date.now();
+  if (cachedDistBuildId && now - cachedDistBuildIdCheckedAt < 3000) {
+    return cachedDistBuildId;
+  }
+  cachedDistBuildIdCheckedAt = now;
+  try {
+    const idxPath = path.join(DIST_DIR, 'index.html');
+    if (fs.existsSync(idxPath)) {
+      const stat = fs.statSync(idxPath);
+      const html = fs.readFileSync(idxPath, 'utf8');
+      const m = html.match(/index-[A-Za-z0-9_-]+\.js/);
+      cachedDistBuildId = m ? `${m[0]}_${Math.round(stat.mtimeMs)}` : `dist_${Math.round(stat.mtimeMs)}`;
+      return cachedDistBuildId;
+    }
+  } catch {}
+  return cachedDistBuildId || '1';
+}
+
+let lastAutobackupWriteMs = 0;
+let pendingSqlSnapshotTimer = null;
+function scheduleAsyncSqlSnapshotCjs(dataObj, rev) {
+  if (pendingSqlSnapshotTimer) clearTimeout(pendingSqlSnapshotTimer);
+  pendingSqlSnapshotTimer = setTimeout(() => {
+    pendingSqlSnapshotTimer = null;
+    try {
+      const sqlSnapshot = generatePostgresSqlDumpCjs(dataObj, rev);
+      fs.writeFileSync(path.join(DATA_DIR, 'latest_pg_backup.sql'), sqlSnapshot, 'utf8');
+    } catch {}
+  }, 4000);
+}
+
 const server = http.createServer((req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, PUT, DELETE');
@@ -1605,6 +1813,7 @@ const server = http.createServer((req, res) => {
         ok: true,
         rev: currentRev,
         lastRawResetRev,
+        appBuildId: getDistBuildIdCjs(),
         serverTimeMs: Date.now(),
         lastModified: new Date().toISOString(),
       }));
@@ -1747,6 +1956,64 @@ const server = http.createServer((req, res) => {
       return;
     }
 
+    if (parsedUrl.pathname === '/api/db/settings' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk.toString(); });
+      req.on('end', () => {
+        try {
+          const payload = JSON.parse(body || '{}');
+          const incomingSettings = payload.settings && typeof payload.settings === 'object' ? payload.settings : payload;
+          if (!incomingSettings || typeof incomingSettings !== 'object') {
+            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: 'ساختار تنظیمات معتبر نیست.' }));
+            return;
+          }
+
+          let existingData = readDbObjectSafeCjs() || {};
+          if (!existingData || typeof existingData !== 'object') existingData = {};
+          const prevSetting = Array.isArray(existingData.settings) && existingData.settings[0] ? existingData.settings[0] : {};
+          const nowMs = Date.now();
+          const mergedSetting = {
+            ...prevSetting,
+            ...incomingSettings,
+            id: prevSetting.id || incomingSettings.id || 1,
+            _isDefaultSeed: false,
+            _updatedAtMs: Math.max(nowMs, Number(incomingSettings._updatedAtMs) || 0, (Number(prevSetting._updatedAtMs) || 0) + 1),
+          };
+          for (const bf of ['baleBotToken', 'baleChatId', 'telegramBotToken', 'telegramChatId', 'logoUrl']) {
+            if (incomingSettings[bf] === undefined && prevSetting[bf] !== undefined) {
+              mergedSetting[bf] = prevSetting[bf];
+            }
+          }
+          if (!mergedSetting.centralLicenseInfo && prevSetting.centralLicenseInfo) {
+            mergedSetting.centralLicenseInfo = prevSetting.centralLicenseInfo;
+          }
+
+          existingData.settings = [mergedSetting];
+          const tmpFile = DB_FILE + '.tmp';
+          fs.writeFileSync(tmpFile, JSON.stringify(existingData), 'utf8');
+          fs.renameSync(tmpFile, DB_FILE);
+
+          currentRev += 1;
+          writeBotConfigEnvCjs(mergedSetting);
+          scheduleAsyncSqlSnapshotCjs(existingData, currentRev);
+          writePostgresSnapshotToLocalPg(existingData, currentRev);
+
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({
+            ok: true,
+            rev: currentRev,
+            serverTimeMs: nowMs,
+            settings: mergedSetting,
+          }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
     if (parsedUrl.pathname === '/api/db/sync' && req.method === 'POST') {
       let body = '';
       req.on('data', (chunk) => { body += chunk.toString(); });
@@ -1754,6 +2021,7 @@ const server = http.createServer((req, res) => {
         try {
           const payload = JSON.parse(body || '{}');
           const clientRev = Number(payload.clientRevision) || 0;
+          const preSyncRev = currentRev;
 
           let existingData = null;
           if (fs.existsSync(DB_FILE)) {
@@ -1779,35 +2047,36 @@ const server = http.createServer((req, res) => {
           }
 
           let finalDataToSave = payload.data;
-          let wasMerged = false;
+          let shouldReturnMerged = false;
           if (payload.data && (clientHasData || forceOverwrite)) {
             if (serverHasData && existingData) {
-              try {
-                fs.writeFileSync(
-                  path.join(BACKUP_DIR, 'central_db_autobackup.json'),
-                  JSON.stringify(existingData, null, 2),
-                  'utf8'
-                );
-              } catch (e) {}
+              const nowMs = Date.now();
+              if (forceOverwrite || nowMs - lastAutobackupWriteMs > 180000) {
+                lastAutobackupWriteMs = nowMs;
+                try {
+                  fs.writeFileSync(
+                    path.join(BACKUP_DIR, 'central_db_autobackup.json'),
+                    JSON.stringify(existingData),
+                    'utf8'
+                  );
+                } catch (e) {}
+              }
 
               if (!forceOverwrite) {
                 finalDataToSave = mergeDatabaseObjects(existingData, payload.data, false);
-                wasMerged = true;
+                shouldReturnMerged = clientRev > 0 && clientRev < preSyncRev;
               } else {
                 finalDataToSave = mergeDatabaseObjects(existingData, payload.data, true);
-                wasMerged = false;
+                shouldReturnMerged = false;
               }
             }
 
-            const finalJson = JSON.stringify(finalDataToSave, null, 2);
+            const finalJson = JSON.stringify(finalDataToSave);
             const tmpFile = DB_FILE + '.tmp';
             fs.writeFileSync(tmpFile, finalJson, 'utf8');
             fs.renameSync(tmpFile, DB_FILE);
-            try {
-              const sqlSnapshot = generatePostgresSqlDumpCjs(finalDataToSave, currentRev + 1);
-              fs.writeFileSync(path.join(DATA_DIR, 'latest_pg_backup.sql'), sqlSnapshot, 'utf8');
-            } catch (e) {}
             currentRev += forceOverwrite ? 100 : 1;
+            scheduleAsyncSqlSnapshotCjs(finalDataToSave, currentRev);
             writePostgresSnapshotToLocalPg(finalDataToSave, currentRev);
           }
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1815,8 +2084,8 @@ const server = http.createServer((req, res) => {
             ok: true,
             rev: currentRev,
             serverTimeMs: Date.now(),
-            merged: wasMerged,
-            data: wasMerged ? finalDataToSave : undefined,
+            merged: shouldReturnMerged,
+            data: shouldReturnMerged ? finalDataToSave : undefined,
           }));
         } catch (err) {
           res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1899,6 +2168,10 @@ const server = http.createServer((req, res) => {
           try { fs.writeFileSync(path.join(DATA_DIR, 'latest_pg_backup.sql'), sqlDump, 'utf8'); } catch {}
 
           const result = await sendBotMessageNode(token, chatId, finalCaption, sqlFileName, sqlDump, hostDomain, 'application/sql; charset=utf-8');
+          if (result && result.ok) {
+            writeAutoBackupLastSentMsCjs(Date.now());
+            lastAutoBackupFailCooldownMsCjs = 0;
+          }
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({
             ...result,
@@ -2109,6 +2382,23 @@ const server = http.createServer((req, res) => {
       return;
     }
 
+    if (req.method === 'POST' && parsedUrl.pathname === '/api/backup/run-auto') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk.toString(); });
+      req.on('end', async () => {
+        try {
+          const payload = JSON.parse(body || '{}');
+          const out = await runScheduledPostgresAutoBackupCjs(Boolean(payload && payload.force));
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: true, ...out }));
+        } catch (err) {
+          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: (err && err.message) || 'خطا در اجرای بکاپ خودکار' }));
+        }
+      });
+      return;
+    }
+
     if (req.method === 'POST' && parsedUrl.pathname === '/api/db/auto-backup-run') {
       const savedPaths = triggerServerSideAutoBackup('scheduled_run');
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -2150,7 +2440,7 @@ const server = http.createServer((req, res) => {
         res.end('Internal Server Error');
         return;
       }
-      if (ext === '.html' || safePath.includes('sw.js') || safePath.includes('registerSW')) {
+      if (ext === '.html' || ext === '.webmanifest' || safePath.includes('sw.js') || safePath.includes('registerSW')) {
         res.writeHead(200, {
           'Content-Type': contentType,
           'Cache-Control': 'no-cache, no-store, must-revalidate, max-age=0',
@@ -2186,4 +2476,12 @@ server.listen(PORT, '0.0.0.0', () => {
     });
   }
   console.log('═'.repeat(66) + '\n');
+
+  // Autonomous Server-Side Scheduled Bot Auto-Backup Loop (checks every 2 minutes)
+  setTimeout(() => {
+    runScheduledPostgresAutoBackupCjs(false).catch(() => {});
+  }, 30000);
+  setInterval(() => {
+    runScheduledPostgresAutoBackupCjs(false).catch(() => {});
+  }, 2 * 60 * 1000);
 });

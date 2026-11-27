@@ -30,8 +30,8 @@ import {
   testServerConnection,
   createSafetyBackupBeforeRoleSwitch,
   setServerUrl,
-  pullFromCentralServer,
   pushToCentralServer,
+  pushSettingsFast,
   updateServerPort,
 } from '../../lib/networkSync';
 
@@ -170,15 +170,39 @@ export const NodeRoleManagerModal: React.FC<NodeRoleManagerModalProps> = ({
     }
   };
 
-  const handleTestClientConnection = async () => {
-    let cleanHost = clientHostInput.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  const buildClientTargetUrl = () => {
+    const rawHost = clientHostInput.trim().replace(/\/+$/, '');
     const cleanPort = clientPortInput.trim();
-    if (!cleanHost) {
+    if (!rawHost) return '';
+    const hasExplicitHttps = /^https:\/\//i.test(rawHost);
+    const hasExplicitHttp = /^http:\/\//i.test(rawHost);
+    const cleanHost = rawHost.replace(/^https?:\/\//i, '');
+    const hasHostPort = /:\d+$/.test(cleanHost);
+
+    if (hasExplicitHttps) return `https://${cleanHost}`;
+    if (hasExplicitHttp) {
+      return cleanPort && !hasHostPort && cleanPort !== '80'
+        ? `http://${cleanHost}:${cleanPort}`
+        : `http://${cleanHost}`;
+    }
+    const isPageHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
+    if (hostType === 'domain') {
+      const useHttps = isPageHttps || cleanPort === '443' || !cleanPort || cleanPort === '80';
+      if (useHttps && cleanPort !== '80') {
+        return cleanPort && cleanPort !== '443' && !hasHostPort ? `https://${cleanHost}:${cleanPort}` : `https://${cleanHost}`;
+      }
+      return cleanPort && cleanPort !== '80' && !hasHostPort ? `http://${cleanHost}:${cleanPort}` : `http://${cleanHost}`;
+    }
+    return cleanPort && cleanPort !== '80' && !hasHostPort ? `http://${cleanHost}:${cleanPort}` : `http://${cleanHost}`;
+  };
+
+  const handleTestClientConnection = async () => {
+    const constructedUrl = buildClientTargetUrl();
+    if (!constructedUrl) {
       setTestConnResult({ ok: false, message: 'لطفاً آدرس آی‌پی یا نام دامنه سرور را وارد فرمایید.' });
       return;
     }
 
-    const constructedUrl = cleanPort ? `http://${cleanHost}:${cleanPort}` : `http://${cleanHost}`;
     setIsTestingConn(true);
     setTestConnResult(null);
 
@@ -296,34 +320,38 @@ export const NodeRoleManagerModal: React.FC<NodeRoleManagerModalProps> = ({
     setErrorMessage(null);
 
     try {
+      const resolvedTarget = (targetServerUrl || buildClientTargetUrl()).trim().replace(/\/+$/, '');
+
       // If switching from Server -> Client: test target server connection first!
       if (targetRole === 'client') {
-        const cleanTarget = targetServerUrl.trim().replace(/\/+$/, '');
-        if (!cleanTarget) {
+        if (!resolvedTarget) {
           throw new Error('لطفاً آدرس IP یا دامنه سرور مرکزی مقصد را وارد فرمایید.');
         }
 
         setStatusMessage('در حال سنجش ارتباط با سرور مرکزی مقصد...');
-        const testRes = await testServerConnection(cleanTarget);
+        const testRes = await testServerConnection(resolvedTarget);
         if (!testRes.ok) {
           throw new Error(`ارتباط با سرور مقصد برقرار نشد: ${testRes.error}`);
         }
 
         // Apply new server URL
-        setServerUrl(cleanTarget);
+        setServerUrl(resolvedTarget);
       }
 
       // Update node role in localStorage & settings
       setNodeRole(targetRole);
       setCurrentRole(targetRole);
 
-      // Update in AppSettings if exists
+      const nextTs = Date.now();
       const currentSettings = await db.settings.toCollection().first();
       if (currentSettings?.id) {
-        await db.settings.update(currentSettings.id, {
+        const updatedPatch = {
           terminalRole: targetRole,
-          centralServerAddress: targetRole === 'client' ? targetServerUrl.trim() : undefined,
-        });
+          centralServerAddress: targetRole === 'client' ? resolvedTarget : undefined,
+          _updatedAtMs: Math.max(nextTs, (Number((currentSettings as any)._updatedAtMs) || 0) + 1000),
+        };
+        await db.settings.update(currentSettings.id, updatedPatch as any);
+        void pushSettingsFast({ ...currentSettings, ...updatedPatch });
       }
 
       // If switching to Server: push current safe database state as master
@@ -332,7 +360,6 @@ export const NodeRoleManagerModal: React.FC<NodeRoleManagerModalProps> = ({
         await pushToCentralServer(false);
       } else {
         setStatusMessage('سیستم به عنوان کلاینت با سرور مرکزی تنظیم گردید.');
-        await pullFromCentralServer(false);
       }
 
       setSwitchStep('success');
@@ -841,7 +868,7 @@ export const NodeRoleManagerModal: React.FC<NodeRoleManagerModalProps> = ({
                     </button>
 
                     <div className="text-[11px] text-slate-600 font-mono" dir="ltr">
-                      آدرس کامل: <strong className="text-blue-900">http://{clientHostInput.trim()}:{clientPortInput.trim()}</strong>
+                      آدرس کامل: <strong className="text-blue-900">{buildClientTargetUrl() || '---'}</strong>
                     </div>
                   </div>
 

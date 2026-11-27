@@ -260,8 +260,20 @@ export default function App() {
 
   // Auto-purge stale Service Worker and webview caches when upgrading versions
   useEffect(() => {
+    let reloading = false;
+    const handleControllerChange = () => {
+      if (reloading) return;
+      reloading = true;
+      window.location.reload();
+    };
     try {
-      const CURRENT_VERSION = '2.1.0-pg-sql';
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.addEventListener('controllerchange', handleControllerChange);
+        navigator.serviceWorker.getRegistrations().then((regs) => {
+          regs.forEach((r) => r.update().catch(() => {}));
+        }).catch(() => {});
+      }
+      const CURRENT_VERSION = '2.2.0-fast-sync';
       const storedVersion = window.localStorage.getItem('arka_build_version');
       if (storedVersion !== CURRENT_VERSION) {
         window.localStorage.setItem('arka_build_version', CURRENT_VERSION);
@@ -284,7 +296,10 @@ export default function App() {
           if (!alreadyReloaded) {
             window.sessionStorage.setItem(reloadKey, '1');
             Promise.allSettled(purgePromises).then(() => {
-              window.location.reload();
+              if (!reloading) {
+                reloading = true;
+                window.location.reload();
+              }
             });
           }
         }
@@ -292,6 +307,13 @@ export default function App() {
     } catch {
       // ignore
     }
+    return () => {
+      try {
+        if ('serviceWorker' in navigator) {
+          navigator.serviceWorker.removeEventListener('controllerchange', handleControllerChange);
+        }
+      } catch {}
+    };
   }, []);
 
   // Initialize central network synchronization and database once session is active
@@ -405,7 +427,7 @@ export default function App() {
     runServerAutoBackupCheck(false);
     const timer = setInterval(() => {
       runServerAutoBackupCheck(false);
-    }, 10 * 60 * 1000);
+    }, 2 * 60 * 1000);
 
     return () => clearInterval(timer);
   }, [
