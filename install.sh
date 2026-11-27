@@ -188,7 +188,14 @@ install_npm_dependencies() {
             fi
             return 0
         fi
-        echo "[!] Attempt failed; cleaning partial node_modules before next retry..."
+        echo "[!] Attempt failed; wiping partial node_modules and retrying ${REG} cleanly..."
+        rm -rf node_modules 2>/dev/null || true
+        if npm install "${EXTRA_FLAGS[@]}" --no-audit --no-fund --maxsockets=2 --registry="$REG"; then
+            if [ "$MODE" = "web" ] && [ ! -d "node_modules/vite-plugin-pwa" ]; then
+                npm install --omit=dev --no-save --no-package-lock --no-audit --no-fund --maxsockets=2 --registry="$REG" vite-plugin-pwa || true
+            fi
+            return 0
+        fi
         rm -rf node_modules 2>/dev/null || true
     done
     echo "[!] Retrying npm install without lockfile pinning..."
