@@ -150,6 +150,29 @@ sync_git_origin() {
     git -C "$TARGET_DIR" reset --hard "origin/${TARGET_BRANCH}"
 }
 
+install_npm_dependencies() {
+    export ELECTRON_SKIP_BINARY_DOWNLOAD=1
+    local REGISTRIES=(
+        "https://registry.npmjs.org"
+        "https://registry.npmmirror.com"
+    )
+    local REG
+    for REG in "${REGISTRIES[@]}"; do
+        echo "[i] Installing npm dependencies via ${REG}..."
+        npm config set registry "$REG" 2>/dev/null || true
+        if npm install --no-audit --no-fund --registry="$REG"; then
+            return 0
+        fi
+    done
+    echo "[!] Retrying npm install without lockfile pinning (resolving latest compatible versions)..."
+    for REG in "${REGISTRIES[@]}"; do
+        if npm install --no-audit --no-fund --no-package-lock --legacy-peer-deps --registry="$REG"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 get_active_port() {
     if [ -f "/etc/nginx/sites-available/arka-restaurant.conf" ]; then
         local NP
@@ -1782,9 +1805,7 @@ install_app() {
     if [ ! -f "$INSTALL_DIR/dist/index.html" ]; then
         echo "[i] Building production frontend bundle (this may take 1-2 minutes)..."
         apt-get install -y nodejs npm || true
-        export ELECTRON_SKIP_BINARY_DOWNLOAD=1
-        npm config set registry https://registry.npmmirror.com
-        npm install --no-audit --no-fund && npm run build || true
+        install_npm_dependencies && npm run build || true
     else
         echo "[v] Pre-built production bundle (dist/index.html) ready!"
     fi
@@ -1932,9 +1953,7 @@ update_app_post_pull() {
     ensure_swap
     if [ -f "$INSTALL_DIR/package.json" ]; then
         apt-get install -y nodejs npm || true
-        export ELECTRON_SKIP_BINARY_DOWNLOAD=1
-        npm config set registry https://registry.npmmirror.com
-        npm install --no-audit --no-fund && npm run build || true
+        install_npm_dependencies && npm run build || true
     fi
 
     local SERVER_IP
@@ -2153,9 +2172,7 @@ build_tauri_windows_on_linux() {
     fi
 
     echo "[+] Step 4/5: Installing Frontend Dependencies & Building Web Bundle..."
-    export ELECTRON_SKIP_BINARY_DOWNLOAD=1
-    npm config set registry https://registry.npmmirror.com 2>/dev/null || true
-    npm install --no-audit --no-fund
+    install_npm_dependencies
     node fix-ico.cjs 2>/dev/null || true
     npx @tauri-apps/cli icon src/assets/images/arka_logo.png 2>/dev/null || true
     npm run build
