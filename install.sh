@@ -150,8 +150,22 @@ sync_git_origin() {
     git -C "$TARGET_DIR" reset --hard "origin/${TARGET_BRANCH}"
 }
 
+clean_npm_leftovers() {
+    if [ -d "node_modules" ]; then
+        find node_modules -maxdepth 2 -name '.*-*' -exec rm -rf {} + 2>/dev/null || true
+    fi
+}
+
 install_npm_dependencies() {
     export ELECTRON_SKIP_BINARY_DOWNLOAD=1
+    export NODE_OPTIONS="--max-old-space-size=1536"
+    export npm_config_progress=false
+    export npm_config_maxsockets=3
+    export npm_config_audit=false
+    export npm_config_fund=false
+
+    ensure_swap
+
     local REGISTRIES=(
         "https://registry.npmjs.org"
         "https://registry.npmmirror.com"
@@ -159,16 +173,21 @@ install_npm_dependencies() {
     local REG
     for REG in "${REGISTRIES[@]}"; do
         echo "[i] Installing npm dependencies via ${REG}..."
+        clean_npm_leftovers
         npm config set registry "$REG" 2>/dev/null || true
-        if npm install --no-audit --no-fund --registry="$REG"; then
+        if npm install --no-audit --no-fund --maxsockets=3 --registry="$REG"; then
             return 0
         fi
+        echo "[!] Attempt failed; cleaning partial node_modules before next retry..."
+        rm -rf node_modules 2>/dev/null || true
     done
     echo "[!] Retrying npm install without lockfile pinning (resolving latest compatible versions)..."
     for REG in "${REGISTRIES[@]}"; do
-        if npm install --no-audit --no-fund --no-package-lock --legacy-peer-deps --registry="$REG"; then
+        clean_npm_leftovers
+        if npm install --no-audit --no-fund --no-package-lock --legacy-peer-deps --maxsockets=3 --registry="$REG"; then
             return 0
         fi
+        rm -rf node_modules 2>/dev/null || true
     done
     return 1
 }
@@ -318,12 +337,23 @@ check_root() {
 }
 
 ensure_swap() {
-    if [ "$(swapon --show | wc -l)" -eq 0 ]; then
-        echo "[i] Configuring 2GB swap file for low-memory VPS stability..."
-        fallocate -l 2G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=2048 2>/dev/null || true
-        chmod 600 /swapfile 2>/dev/null || true
-        mkswap /swapfile 2>/dev/null || true
-        swapon /swapfile 2>/dev/null || true
+    local SWAP_MB
+    SWAP_MB=$(free -m 2>/dev/null | awk '/^Swap:/{print $2}')
+    SWAP_MB=${SWAP_MB:-0}
+    if [ "$(swapon --show 2>/dev/null | wc -l)" -eq 0 ] || [ "$SWAP_MB" -lt 1500 ]; then
+        local SWAP_TARGET="/swapfile"
+        if swapon --show 2>/dev/null | grep -q "/swapfile"; then
+            SWAP_TARGET="/swapfile_arka"
+        fi
+        if [ ! -f "$SWAP_TARGET" ]; then
+            echo "[i] Configuring 2GB swap file ($SWAP_TARGET) for low-memory VPS stability..."
+            fallocate -l 2G "$SWAP_TARGET" 2>/dev/null || dd if=/dev/zero of="$SWAP_TARGET" bs=1M count=2048 2>/dev/null || true
+            chmod 600 "$SWAP_TARGET" 2>/dev/null || true
+            mkswap "$SWAP_TARGET" 2>/dev/null || true
+            swapon "$SWAP_TARGET" 2>/dev/null || true
+        else
+            swapon "$SWAP_TARGET" 2>/dev/null || true
+        fi
     fi
 }
 
@@ -1805,6 +1835,7 @@ install_app() {
     if [ ! -f "$INSTALL_DIR/dist/index.html" ]; then
         echo "[i] Building production frontend bundle (this may take 1-2 minutes)..."
         apt-get install -y nodejs npm || true
+        export NODE_OPTIONS="--max-old-space-size=1536"
         install_npm_dependencies && npm run build || true
     else
         echo "[v] Pre-built production bundle (dist/index.html) ready!"
@@ -1953,6 +1984,7 @@ update_app_post_pull() {
     ensure_swap
     if [ -f "$INSTALL_DIR/package.json" ]; then
         apt-get install -y nodejs npm || true
+        export NODE_OPTIONS="--max-old-space-size=1536"
         install_npm_dependencies && npm run build || true
     fi
 
