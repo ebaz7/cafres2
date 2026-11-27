@@ -3,12 +3,152 @@
 # Arka Restaurant Software - One-Click Iran-Optimized Installer & Manager
 # Networked Central Server & Multi-Terminal Live Sync Architecture
 # Compatible with National Internet (Net Melli) & Local Mirrors / Caching Proxies
-# Repository: https://github.com/ebaz7/restaurant-poor.git
+# Repository: https://github.com/ebaz7/cafres2.git
 # ==============================================================================
 
 APP_NAME="arka-restaurant"
 INSTALL_DIR="/opt/arka-restaurant"
-REPO_URL="https://github.com/ebaz7/restaurant-poor.git"
+DEFAULT_REPO_URL="https://github.com/ebaz7/cafres2.git"
+REPO_URL="${ARKA_REPO_URL:-$DEFAULT_REPO_URL}"
+
+get_active_repo_url() {
+    if [ -n "${ARKA_REPO_URL:-}" ]; then
+        echo "$ARKA_REPO_URL"
+        return 0
+    fi
+    if [ -d "$INSTALL_DIR/.git" ] && command -v git >/dev/null 2>&1; then
+        local GIT_ORIGIN
+        GIT_ORIGIN=$(git -C "$INSTALL_DIR" remote get-url origin 2>/dev/null | xargs)
+        if [ -n "$GIT_ORIGIN" ]; then
+            echo "$GIT_ORIGIN"
+            return 0
+        fi
+    fi
+    if [ -f "/opt/arka-backup/repo_url.conf" ]; then
+        local CONF_REPO
+        CONF_REPO=$(tr -d '\r\n' < "/opt/arka-backup/repo_url.conf" 2>/dev/null | xargs)
+        if [ -n "$CONF_REPO" ]; then
+            echo "$CONF_REPO"
+            return 0
+        fi
+    fi
+    if [ -f "$INSTALL_DIR/data/repo_url.conf" ]; then
+        local DATA_REPO
+        DATA_REPO=$(tr -d '\r\n' < "$INSTALL_DIR/data/repo_url.conf" 2>/dev/null | xargs)
+        if [ -n "$DATA_REPO" ]; then
+            echo "$DATA_REPO"
+            return 0
+        fi
+    fi
+    echo "$REPO_URL"
+}
+
+save_repo_url() {
+    local TARGET_REPO
+    TARGET_REPO=$(echo "${1:-}" | tr -d '\r\n' | xargs)
+    if [ -z "$TARGET_REPO" ]; then
+        return 1
+    fi
+    mkdir -p /opt/arka-backup
+    echo "$TARGET_REPO" > "/opt/arka-backup/repo_url.conf"
+    if [ -d "$INSTALL_DIR" ]; then
+        mkdir -p "$INSTALL_DIR/data"
+        echo "$TARGET_REPO" > "$INSTALL_DIR/data/repo_url.conf"
+        chmod 666 "$INSTALL_DIR/data/repo_url.conf" 2>/dev/null || true
+    fi
+    REPO_URL="$TARGET_REPO"
+}
+
+validate_git_remote_url() {
+    local URL
+    URL=$(echo "${1:-}" | tr -d '\r\n' | xargs)
+    [[ "$URL" =~ ^(https?://|git@|ssh://|git://).+ ]]
+}
+
+prompt_and_apply_repo_remote() {
+    local TARGET_DIR="${1:-$INSTALL_DIR}"
+    local CURRENT_REMOTE=""
+    if [ -d "$TARGET_DIR/.git" ] && command -v git >/dev/null 2>&1; then
+        CURRENT_REMOTE=$(git -C "$TARGET_DIR" remote get-url origin 2>/dev/null | xargs)
+    fi
+    if [ -z "$CURRENT_REMOTE" ]; then
+        CURRENT_REMOTE=$(get_active_repo_url)
+    fi
+
+    echo "----------------------------------------------------------------"
+    echo "[i] Active Git Remote: $CURRENT_REMOTE"
+
+    local NEW_REMOTE=""
+    if [ -n "${ARKA_NEW_REPO_URL:-}" ]; then
+        NEW_REMOTE=$(echo "$ARKA_NEW_REPO_URL" | tr -d '\r\n' | xargs)
+        echo "[i] Using provided remote URL: $NEW_REMOTE"
+    elif [ -t 0 ] || { [ -e /dev/tty ] && [ -r /dev/tty ]; }; then
+        while true; do
+            echo "[i] برای استفاده از ریموت جدید آدرس ریپو را وارد کنید یا Enter بزنید تا همین آدرس بماند:"
+            if [ -r /dev/tty ]; then
+                read -r -p "[-] New Git remote URL (Enter to keep current): " NEW_REMOTE < /dev/tty || true
+            else
+                read -r -p "[-] New Git remote URL (Enter to keep current): " NEW_REMOTE || true
+            fi
+            NEW_REMOTE=$(echo "$NEW_REMOTE" | tr -d '\r\n' | xargs)
+            if [ -z "$NEW_REMOTE" ]; then
+                break
+            fi
+            if validate_git_remote_url "$NEW_REMOTE"; then
+                break
+            fi
+            echo "[!] Invalid Git URL format. Expected https://... or git@... (e.g. https://github.com/user/repo.git)"
+        done
+    fi
+
+    local CHOSEN_REMOTE="$CURRENT_REMOTE"
+    if [ -n "$NEW_REMOTE" ]; then
+        CHOSEN_REMOTE="$NEW_REMOTE"
+        echo "[v] Switching repository remote to: $CHOSEN_REMOTE"
+    else
+        echo "[i] Keeping current repository remote: $CHOSEN_REMOTE"
+    fi
+
+    save_repo_url "$CHOSEN_REMOTE"
+
+    if [ -d "$TARGET_DIR" ] && command -v git >/dev/null 2>&1; then
+        if [ ! -d "$TARGET_DIR/.git" ]; then
+            git -C "$TARGET_DIR" init >/dev/null 2>&1 || true
+        fi
+        if git -C "$TARGET_DIR" remote get-url origin >/dev/null 2>&1; then
+            git -C "$TARGET_DIR" remote set-url origin "$CHOSEN_REMOTE"
+        else
+            git -C "$TARGET_DIR" remote add origin "$CHOSEN_REMOTE"
+        fi
+    fi
+
+    REPO_URL="$CHOSEN_REMOTE"
+}
+
+sync_git_origin() {
+    local TARGET_DIR="${1:-$INSTALL_DIR}"
+    if ! command -v git >/dev/null 2>&1 || [ ! -d "$TARGET_DIR/.git" ]; then
+        return 1
+    fi
+    git -C "$TARGET_DIR" fetch --all --prune || return 1
+    local TARGET_BRANCH=""
+    TARGET_BRANCH=$(git -C "$TARGET_DIR" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's@^refs/remotes/origin/@@')
+    if [ -z "$TARGET_BRANCH" ] || ! git -C "$TARGET_DIR" show-ref --verify --quiet "refs/remotes/origin/$TARGET_BRANCH"; then
+        if git -C "$TARGET_DIR" show-ref --verify --quiet "refs/remotes/origin/main"; then
+            TARGET_BRANCH="main"
+        elif git -C "$TARGET_DIR" show-ref --verify --quiet "refs/remotes/origin/master"; then
+            TARGET_BRANCH="master"
+        else
+            TARGET_BRANCH=$(git -C "$TARGET_DIR" for-each-ref --format='%(refname:short)' refs/remotes/origin/ 2>/dev/null | grep -v 'origin/HEAD' | head -n1 | sed 's@^origin/@@')
+        fi
+    fi
+    if [ -z "$TARGET_BRANCH" ]; then
+        TARGET_BRANCH="main"
+    fi
+    echo "[i] Syncing branch: origin/${TARGET_BRANCH}"
+    git -C "$TARGET_DIR" checkout -B "$TARGET_BRANCH" "origin/${TARGET_BRANCH}" 2>/dev/null || true
+    git -C "$TARGET_DIR" reset --hard "origin/${TARGET_BRANCH}"
+}
 
 get_active_port() {
     if [ -f "/etc/nginx/sites-available/arka-restaurant.conf" ]; then
@@ -131,6 +271,8 @@ print_banner() {
     SERVER_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
     local PUB_PORT
     PUB_PORT=$(get_public_port 2>/dev/null || echo "80")
+    local ACTIVE_REPO
+    ACTIVE_REPO=$(get_active_repo_url 2>/dev/null || echo "$REPO_URL")
     echo "================================================================"
     echo "   Arka Restaurant Management Software - Linux Installer & Manager"
     echo "   Networked Central Server, Multi-Terminal Live Sync & SSL"
@@ -141,6 +283,7 @@ print_banner() {
             echo "   Active Server URL: http://${SERVER_IP}:${PUB_PORT}"
         fi
     fi
+    echo "   Git Repository:    ${ACTIVE_REPO}"
     echo "================================================================"
 }
 
@@ -1557,17 +1700,33 @@ install_app() {
         echo "[v] Project files found in current directory. Copying to $INSTALL_DIR..."
         mkdir -p "$INSTALL_DIR"
         cp -rf ./* "$INSTALL_DIR"/ 2>/dev/null || true
+        save_repo_url "$(get_active_repo_url)"
     elif [ -d "$INSTALL_DIR/.git" ]; then
-        echo "[i] Existing installation found in $INSTALL_DIR. Pulling latest updates..."
+        echo "[i] Existing installation found in $INSTALL_DIR. Checking repository remote & pulling latest updates..."
+        prompt_and_apply_repo_remote "$INSTALL_DIR"
         cd "$INSTALL_DIR" || exit 1
-        git fetch --all && git reset --hard origin/main || true
+        sync_git_origin "$INSTALL_DIR" || true
     else
-        echo "[i] Cloning source code from GitHub..."
+        local CLONE_REPO
+        CLONE_REPO=$(get_active_repo_url)
+        if [ -t 0 ] || { [ -e /dev/tty ] && [ -r /dev/tty ]; }; then
+            if [ -r /dev/tty ]; then
+                read -r -p "[-] Git repository URL to clone (Enter for $CLONE_REPO): " INPUT_CLONE_REPO < /dev/tty || true
+            else
+                read -r -p "[-] Git repository URL to clone (Enter for $CLONE_REPO): " INPUT_CLONE_REPO || true
+            fi
+            INPUT_CLONE_REPO=$(echo "$INPUT_CLONE_REPO" | tr -d '\r\n' | xargs)
+            if [ -n "$INPUT_CLONE_REPO" ] && validate_git_remote_url "$INPUT_CLONE_REPO"; then
+                CLONE_REPO="$INPUT_CLONE_REPO"
+            fi
+        fi
+        echo "[i] Cloning source code from $CLONE_REPO..."
         rm -rf "$INSTALL_DIR"
-        git clone "$REPO_URL" "$INSTALL_DIR" || {
-            echo "[!] Failed to clone repository. Please upload project files to $INSTALL_DIR and run again."
+        git clone "$CLONE_REPO" "$INSTALL_DIR" || {
+            echo "[!] Failed to clone repository from $CLONE_REPO. Please upload project files to $INSTALL_DIR and run again."
             exit 1
         }
+        save_repo_url "$CLONE_REPO"
     fi
 
     cd "$INSTALL_DIR" || exit 1
@@ -1841,15 +2000,23 @@ update_app() {
             cp -rf "$INSTALL_DIR/data/"* /tmp/arka_data_preserve/ 2>/dev/null || true
         fi
 
-        echo "[+] Step 2/4: Fetching latest software version from repository..."
+        echo "[+] Step 2/4: Selecting Git remote & fetching latest software version..."
         cd "$INSTALL_DIR" || exit 1
-        if command -v git &> /dev/null && [ -d ".git" ]; then
-            git fetch --all && git reset --hard origin/main
+        if command -v git &> /dev/null; then
+            prompt_and_apply_repo_remote "$INSTALL_DIR"
+            sync_git_origin "$INSTALL_DIR" || {
+                echo "[!] Failed to fetch/reset from remote repository ($REPO_URL)."
+                mkdir -p "$INSTALL_DIR/data"
+                cp -rf /tmp/arka_data_preserve/* "$INSTALL_DIR/data/" 2>/dev/null || true
+                rm -rf /tmp/arka_data_preserve
+                return 1
+            }
         fi
 
         mkdir -p "$INSTALL_DIR/data"
         cp -rf /tmp/arka_data_preserve/* "$INSTALL_DIR/data/" 2>/dev/null || true
         rm -rf /tmp/arka_data_preserve
+        save_repo_url "$REPO_URL"
 
         chmod +x "$INSTALL_DIR/install.sh" 2>/dev/null || true
         if [ -f "/root/install.sh" ]; then
@@ -1911,11 +2078,14 @@ build_tauri_windows_on_linux() {
         echo "[i] Preparing project source code in $INSTALL_DIR..."
         apt-get update -y
         apt-get install -y git curl ca-certificates || true
+        local ACTIVE_CLONE_REPO
+        ACTIVE_CLONE_REPO=$(get_active_repo_url)
         rm -rf "$INSTALL_DIR"
-        git clone "$REPO_URL" "$INSTALL_DIR" || {
-            echo "[!] Failed to clone repository from $REPO_URL."
+        git clone "$ACTIVE_CLONE_REPO" "$INSTALL_DIR" || {
+            echo "[!] Failed to clone repository from $ACTIVE_CLONE_REPO."
             return 1
         }
+        save_repo_url "$ACTIVE_CLONE_REPO"
         WORK_DIR="$INSTALL_DIR"
     fi
 
@@ -2091,6 +2261,15 @@ build_tauri_windows_on_linux() {
 
 main_menu() {
     check_root
+    if [ "${1:-}" == "--repo" ] && [ -n "${2:-}" ]; then
+        export ARKA_NEW_REPO_URL="$2"
+        save_repo_url "$2"
+        shift 2
+    fi
+    if [ "${1:-}" == "--update" ]; then
+        update_app
+        exit $?
+    fi
     if [ "${1:-}" == "--build-tauri-win" ]; then
         build_tauri_windows_on_linux
         exit $?
