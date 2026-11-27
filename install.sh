@@ -157,14 +157,20 @@ clean_npm_leftovers() {
 }
 
 install_npm_dependencies() {
+    local MODE="${1:-web}"
     export ELECTRON_SKIP_BINARY_DOWNLOAD=1
     export NODE_OPTIONS="--max-old-space-size=1536"
     export npm_config_progress=false
-    export npm_config_maxsockets=3
+    export npm_config_maxsockets=2
     export npm_config_audit=false
     export npm_config_fund=false
 
     ensure_swap
+
+    local EXTRA_FLAGS=()
+    if [ "$MODE" = "web" ]; then
+        EXTRA_FLAGS+=(--omit=dev)
+    fi
 
     local REGISTRIES=(
         "https://registry.npmjs.org"
@@ -172,19 +178,26 @@ install_npm_dependencies() {
     )
     local REG
     for REG in "${REGISTRIES[@]}"; do
-        echo "[i] Installing npm dependencies via ${REG}..."
+        echo "[i] Installing npm dependencies (${MODE}) via ${REG}..."
         clean_npm_leftovers
         npm config set registry "$REG" 2>/dev/null || true
-        if npm install --no-audit --no-fund --maxsockets=3 --registry="$REG"; then
+        if npm install "${EXTRA_FLAGS[@]}" --no-audit --no-fund --maxsockets=2 --registry="$REG"; then
+            if [ "$MODE" = "web" ] && [ ! -d "node_modules/vite-plugin-pwa" ]; then
+                echo "[i] Installing vite-plugin-pwa for frontend build..."
+                npm install --omit=dev --no-save --no-package-lock --no-audit --no-fund --maxsockets=2 --registry="$REG" vite-plugin-pwa || true
+            fi
             return 0
         fi
         echo "[!] Attempt failed; cleaning partial node_modules before next retry..."
         rm -rf node_modules 2>/dev/null || true
     done
-    echo "[!] Retrying npm install without lockfile pinning (resolving latest compatible versions)..."
+    echo "[!] Retrying npm install without lockfile pinning..."
     for REG in "${REGISTRIES[@]}"; do
         clean_npm_leftovers
-        if npm install --no-audit --no-fund --no-package-lock --legacy-peer-deps --maxsockets=3 --registry="$REG"; then
+        if npm install "${EXTRA_FLAGS[@]}" --no-audit --no-fund --no-package-lock --legacy-peer-deps --maxsockets=2 --registry="$REG"; then
+            if [ "$MODE" = "web" ] && [ ! -d "node_modules/vite-plugin-pwa" ]; then
+                npm install --omit=dev --no-save --no-package-lock --no-audit --no-fund --maxsockets=2 --registry="$REG" vite-plugin-pwa || true
+            fi
             return 0
         fi
         rm -rf node_modules 2>/dev/null || true
@@ -2204,7 +2217,7 @@ build_tauri_windows_on_linux() {
     fi
 
     echo "[+] Step 4/5: Installing Frontend Dependencies & Building Web Bundle..."
-    install_npm_dependencies
+    install_npm_dependencies "full"
     node fix-ico.cjs 2>/dev/null || true
     npx @tauri-apps/cli icon src/assets/images/arka_logo.png 2>/dev/null || true
     npm run build
