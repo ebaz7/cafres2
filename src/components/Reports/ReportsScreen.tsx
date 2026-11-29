@@ -2,7 +2,7 @@ import { useState, useMemo, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, Order, repairExcessZeroInflationInDatabase } from '../../lib/db';
 import { sanitizeOrderMonetaryValues, summarizeCashierSettlements } from '../../lib/accountingEngine';
-import { formatCurrency } from '../../lib/utils';
+import { formatCurrency, sanitizePersianText } from '../../lib/utils';
 import { useFiscalYear } from '../../lib/useFiscalYear';
 import InvoiceEditDeleteModal from '../Common/InvoiceEditDeleteModal';
 import {
@@ -346,7 +346,7 @@ export default function ReportsScreen() {
                 className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex justify-between items-center text-xs"
               >
                 <div>
-                  <span className="font-bold text-slate-800 block">{b.bankName}</span>
+                  <span className="font-bold text-slate-800 block">{sanitizePersianText(b.bankName)}</span>
                   <span className="text-[10px] text-slate-500">{b.txCount} تراکنش موفق</span>
                 </div>
                 <span className="font-mono font-black text-blue-700 text-sm">
@@ -383,7 +383,7 @@ export default function ReportsScreen() {
                 <tbody className="divide-y divide-slate-100">
                   {itemSales.map((item, idx) => (
                     <tr key={idx} className="hover:bg-slate-50 transition-colors">
-                      <td className="py-2.5 px-3 font-bold text-slate-800">{item.name}</td>
+                      <td className="py-2.5 px-3 font-bold text-slate-800">{sanitizePersianText(item.name)}</td>
                       <td className="py-2.5 px-3 font-mono text-slate-600">{item.qty} عدد</td>
                       <td className="py-2.5 px-3 font-mono font-bold text-slate-800">
                         {formatCurrency(item.revenue)}
@@ -440,7 +440,7 @@ export default function ReportsScreen() {
                           ? 'نقدی'
                           : order.paymentMethod === 'credit'
                           ? 'نسیه'
-                          : order.bankName || 'کارتخوان'}
+                          : sanitizePersianText(order.bankName) || 'کارتخوان'}
                       </td>
                       <td className="py-2.5 px-3 text-blue-600 font-mono font-bold">
                         {formatCurrency(order.total)}
