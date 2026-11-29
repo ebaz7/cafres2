@@ -68,6 +68,9 @@
     "tsx": "^4.21.0",
     "typescript": "~5.8.2"
   },
+  "overrides": {
+    "esbuild": "0.25.0"
+  },
   "build": {
     "appId": "com.arkasystem.pos",
     "productName": "Arka System",

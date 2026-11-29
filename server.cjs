@@ -78,9 +78,59 @@ function writePostgresSnapshotToLocalPg(parsedObj, revNum) {
  * Automatically creates timestamped PostgreSQL .sql backups in both default Windows Documents folder
  * and local data/backups directory, rotating older backups so disk never fills up.
  */
+function pruneOldServerBackupsCjs() {
+  const targets = [BACKUP_DIR, getDefaultUserBackupDir(), DATA_DIR];
+  const nowMs = Date.now();
+  const maxAgeMs = 7 * 24 * 3600 * 1000; // 7 days
+
+  for (const dir of targets) {
+    if (!fs.existsSync(dir)) continue;
+    try {
+      const files = fs.readdirSync(dir);
+      for (const f of files) {
+        if (
+          !(f.startsWith('arka_') || f.startsWith('arka_backup_') || f.startsWith('arka_pg_autobackup_'))
+        ) {
+          continue;
+        }
+        const filePath = path.join(dir, f);
+        try {
+          const stat = fs.statSync(filePath);
+          if (stat.isFile()) {
+            const age = nowMs - stat.mtimeMs;
+            if (age > maxAgeMs || (f.endsWith('.sql') && !f.includes('latest'))) {
+              fs.unlinkSync(filePath);
+            }
+          }
+        } catch {}
+      }
+
+      // Keep max 10 recent .arkabak backups per directory
+      const arkabakFiles = fs
+        .readdirSync(dir)
+        .filter((f) => f.startsWith('arka_backup_') && f.endsWith('.arkabak'))
+        .map((f) => ({ path: path.join(dir, f), time: fs.statSync(path.join(dir, f)).mtimeMs }))
+        .sort((a, b) => b.time - a.time);
+
+      if (arkabakFiles.length > 10) {
+        for (let i = 10; i < arkabakFiles.length; i++) {
+          try {
+            fs.unlinkSync(arkabakFiles[i].path);
+          } catch {}
+        }
+      }
+    } catch {}
+  }
+}
+
+/**
+ * Automatically creates timestamped PostgreSQL backups in both default Windows Documents folder
+ * and local data/backups directory, rotating older backups so disk never fills up.
+ */
 function triggerServerSideAutoBackup(reason = 'exit') {
   if (!fs.existsSync(DB_FILE)) return [];
   try {
+    pruneOldServerBackupsCjs();
     const raw = fs.readFileSync(DB_FILE, 'utf8');
     const parsed = JSON.parse(raw);
     repairExcessZeroInflationOnDataObject(parsed, Date.now());
@@ -110,14 +160,14 @@ function triggerServerSideAutoBackup(reason = 'exit') {
           if (fs.existsSync(oldSql)) fs.unlinkSync(oldSql);
         } catch {}
 
-        // Rotate: keep the last 30 ultra-compressed backups in this folder
+        // Rotate: keep the last 10 ultra-compressed backups in this folder
         const existingFiles = fs.readdirSync(targetDir)
           .filter((f) => f.startsWith('arka_backup_') && f.endsWith('.arkabak'))
           .map((f) => ({ name: f, path: path.join(targetDir, f), time: fs.statSync(path.join(targetDir, f)).mtimeMs }))
           .sort((a, b) => b.time - a.time);
 
-        if (existingFiles.length > 30) {
-          for (let i = 30; i < existingFiles.length; i++) {
+        if (existingFiles.length > 10) {
+          for (let i = 10; i < existingFiles.length; i++) {
             try { fs.unlinkSync(existingFiles[i].path); } catch {}
           }
         }
