@@ -15,8 +15,8 @@ import {
 } from '../../lib/db';
 import { scaleMonetaryAmountForCurrencySwitch } from '../../lib/accountingEngine';
 import {
-  exportPostgresSqlBackup,
-  importDB,
+  exportCompressedArchiveBackup,
+  restoreBackupFile,
   sendBackupToMessengers,
   syncBackupToServer,
   setGlobalCurrencyUnit,
@@ -1235,11 +1235,10 @@ pause
     if (isExportingSql) return;
     setIsExportingSql(true);
     try {
-      const pgBundle = await exportPostgresSqlBackup();
-      const blob = new Blob([pgBundle.sql], { type: 'application/sql;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const fileName = `arka_postgres_backup_${new Date().toISOString().split('T')[0]}.sql`;
-      const bytes = blob.size;
+      const archiveBundle = await exportCompressedArchiveBackup();
+      const url = URL.createObjectURL(archiveBundle.blob);
+      const fileName = `arka_backup_${new Date().toISOString().split('T')[0]}.arkabak`;
+      const bytes = archiveBundle.sizeBytes;
       const sizeText =
         bytes >= 1024 * 1024
           ? `${(bytes / (1024 * 1024)).toFixed(2)} MB`
@@ -1253,7 +1252,7 @@ pause
           url,
           fileName,
           sizeText,
-          ordersCount: pgBundle.counts.orders,
+          ordersCount: archiveBundle.counts.orders,
         };
       });
 
@@ -1272,10 +1271,10 @@ pause
 
       showNotice(
         'success',
-        `فایل پشتیبان مستقیم PostgreSQL آماده شد (${pgBundle.counts.orders} فاکتور، ${pgBundle.counts.journalVouchers} سند حسابداری، ${pgBundle.counts.inventoryTransactions} تراکنش انبار و ${pgBundle.counts.appUsers} کاربر). اگر دانلود خودکار در موبایل شروع نشد، دکمه سبز ذخیره مستقیم را لمس کنید.`
+        `بکاپ فوق‌فشرده آماده شد (حجم: ${sizeText} — ${archiveBundle.counts.orders} فاکتور، ${archiveBundle.counts.journalVouchers} سند حسابداری، ${archiveBundle.counts.inventoryTransactions} تراکنش انبار و ${archiveBundle.counts.appUsers} کاربر). اگر دانلود خودکار شروع نشد، دکمه سبز ذخیره مستقیم را لمس کنید.`
       );
     } catch (err: any) {
-      showNotice('error', err?.message || 'خطا در تهیه خروجی مستقیم از پایگاه داده PostgreSQL.');
+      showNotice('error', err?.message || 'خطا در تهیه خروجی فوق‌فشرده از پایگاه داده.');
     } finally {
       setIsExportingSql(false);
     }
@@ -1285,26 +1284,22 @@ pause
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const reader = new FileReader();
-    reader.onload = async (event) => {
-      try {
-        const contentString = event.target?.result as string;
-        await importDB(contentString);
-        const restoredOrders = await db.orders.count();
-        const restoredMenu = await db.menuItems.count();
-        const restoredBanks = await db.bankAccounts.count();
-        const restoredVouchers = await db.journalVouchers.count();
-        const restoredUsers = await db.appUsers.count();
-        showNotice(
-          'success',
-          `بازگردانی جامع اطلاعات با موفقیت روی PostgreSQL انجام شد (${restoredOrders} فاکتور، ${restoredMenu} قلم منو، ${restoredBanks} حساب بانکی، ${restoredVouchers} سند حسابداری و ${restoredUsers} کاربر).`
-        );
-      } catch (err: any) {
-        showNotice('error', err?.message || 'خطا در بازیابی اطلاعات: فرمت فایل نامعتبر است.');
-      }
-    };
-    reader.readAsText(file);
-    if (fileInputRef.current) fileInputRef.current.value = '';
+    try {
+      await restoreBackupFile(file);
+      const restoredOrders = await db.orders.count();
+      const restoredMenu = await db.menuItems.count();
+      const restoredBanks = await db.bankAccounts.count();
+      const restoredVouchers = await db.journalVouchers.count();
+      const restoredUsers = await db.appUsers.count();
+      showNotice(
+        'success',
+        `بازگردانی جامع اطلاعات با موفقیت انجام شد (${restoredOrders} فاکتور، ${restoredMenu} قلم منو، ${restoredBanks} حساب بانکی، ${restoredVouchers} سند حسابداری و ${restoredUsers} کاربر).`
+      );
+    } catch (err: any) {
+      showNotice('error', err?.message || 'خطا در بازیابی اطلاعات: فرمت فایل نامعتبر است.');
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
   };
 
   const handleChange = (
@@ -3460,15 +3455,15 @@ pause
                 </button>
               </div>
 
-              {/* Local File Backup & Restore (Direct PostgreSQL .sql) */}
+              {/* Local File Backup & Restore (Ultra-Compressed .arkabak + legacy .sql/.json) */}
               <div className="bg-white rounded-2xl border border-slate-200 p-4 md:p-5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h2 className="text-sm font-extrabold text-slate-900">
-                      پشتیبان‌گیری و بازیابی مستقیم PostgreSQL
+                      پشتیبان‌گیری فوق‌فشرده و بازیابی کامل سیستم
                     </h2>
                     <p className="text-[11px] text-slate-500 mt-0.5">
-                      دانلود مستقیم کل پایگاه داده PostgreSQL با فرمت استاندارد SQL (فروش، آشپزخانه، انبار، کاربران و حسابداری) یا بازگردانی از فایل SQL / JSON
+                      دانلود کامل تمام اطلاعات با فشرده‌سازی ستونی Brotli (.arkabak — حجم بسیار کم زیر ۱۰ مگابایت حتی پس از ۱۰ سال) یا بازگردانی از فایل .arkabak / .sql / .json
                     </p>
                   </div>
 
@@ -3486,14 +3481,14 @@ pause
                       )}
                       <span>
                         {isExportingSql
-                          ? 'در حال تهیه فایل SQL از PostgreSQL...'
-                          : 'دانلود بکاپ PostgreSQL (.sql)'}
+                          ? 'در حال فشرده‌سازی کامل دیتابیس...'
+                          : 'دانلود بکاپ فوق‌فشرده (.arkabak)'}
                       </span>
                     </button>
 
                     <input
                       type="file"
-                      accept=".sql,.json"
+                      accept=".arkabak,.sql,.sql.gz,.gz,.json"
                       ref={fileInputRef}
                       onChange={handleImport}
                       className="hidden"
@@ -3504,7 +3499,7 @@ pause
                       className="px-4 py-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-xl font-bold text-xs flex items-center gap-1.5 cursor-pointer"
                     >
                       <Upload size={15} />
-                      <span>بازیابی اطلاعات (SQL / JSON)</span>
+                      <span>بازیابی اطلاعات (.arkabak / .sql / .json)</span>
                     </button>
                   </div>
                 </div>
@@ -3512,7 +3507,7 @@ pause
                 {readySqlDownload && (
                   <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3 flex flex-wrap items-center justify-between gap-2">
                     <div className="text-xs font-bold text-emerald-900">
-                      فایل بکاپ SQL آماده ذخیره است ({readySqlDownload.sizeText} — {readySqlDownload.ordersCount} فاکتور)
+                      فایل بکاپ فوق‌فشرده آماده ذخیره است ({readySqlDownload.sizeText} — {readySqlDownload.ordersCount} فاکتور)
                     </div>
                     <a
                       href={readySqlDownload.url}

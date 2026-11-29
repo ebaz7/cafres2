@@ -29,6 +29,12 @@ import {
   parsePostgresSqlDumpToDataObject,
   type PostgresBackupBundle,
 } from './src/db/pgBackup.ts';
+import {
+  decodeArkaBackupArchive,
+  encodeArkaBackupArchive,
+  getArchiveCounts,
+  isArkaBackupArchiveBuffer,
+} from './src/db/compactArchive.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -113,13 +119,13 @@ function sendBotMessageNode(
   chatId: string,
   caption: string,
   fileName: string,
-  fileContent: string,
+  fileContent: string | Buffer,
   platform: 'bale' | 'telegram',
-  contentType: string = 'application/sql; charset=utf-8'
+  contentType: string = 'application/octet-stream'
 ): Promise<{ ok: boolean; error?: string }> {
   const host = platform === 'bale' ? 'tapi.bale.ai' : 'api.telegram.org';
   const safeFileName =
-    path.basename(String(fileName || 'arka_pg_backup.sql')).replace(/[^a-zA-Z0-9._-]/g, '_') || 'arka_pg_backup.sql';
+    path.basename(String(fileName || 'arka_backup.arkabak')).replace(/[^a-zA-Z0-9._-]/g, '_') || 'arka_backup.arkabak';
 
   return new Promise((resolve) => {
     let settled = false;
@@ -136,7 +142,7 @@ function sendBotMessageNode(
     bodyHead += `--${boundary}\r\nContent-Disposition: form-data; name="document"; filename="${safeFileName}"\r\nContent-Type: ${contentType}\r\n\r\n`;
 
     const bodyTail = `\r\n--${boundary}--\r\n`;
-    const fileBuf = Buffer.from(fileContent, 'utf8');
+    const fileBuf = Buffer.isBuffer(fileContent) ? fileContent : Buffer.from(fileContent, 'utf8');
     const contentLength = Buffer.byteLength(bodyHead) + fileBuf.length + Buffer.byteLength(bodyTail);
 
     const req = https.request(
@@ -232,19 +238,27 @@ function getOrCreateServerLicense(dataDir: string) {
   return initialRecord;
 }
 
-function writeServerSidePostgresBackup(dataDir: string, sqlContent: string, reason: string = 'manual') {
-  if (!sqlContent || typeof sqlContent !== 'string') return;
+function writeServerSideCompactBackup(
+  dataDir: string,
+  archiveBuf: Buffer,
+  reason: string = 'manual'
+) {
+  if (!Buffer.isBuffer(archiveBuf) || archiveBuf.length === 0) return;
   try {
     const now = new Date();
     const pad = (n: number) => String(n).padStart(2, '0');
     const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
     const safeReason = String(reason || 'manual').replace(/[^a-zA-Z0-9_-]/g, '');
-    const filename = `arka_pg_autobackup_${stamp}_${safeReason}.sql`;
+    const filename = `arka_backup_${stamp}_${safeReason}.arkabak`;
 
     const backupDir = path.join(dataDir, 'backups');
     if (!fs.existsSync(backupDir)) fs.mkdirSync(backupDir, { recursive: true });
-    fs.writeFileSync(path.join(backupDir, filename), sqlContent, 'utf8');
-    fs.writeFileSync(path.join(dataDir, 'latest_pg_backup.sql'), sqlContent, 'utf8');
+    fs.writeFileSync(path.join(backupDir, filename), archiveBuf);
+    fs.writeFileSync(path.join(dataDir, 'latest_pg_backup.arkabak'), archiveBuf);
+    try {
+      const legacySqlPath = path.join(dataDir, 'latest_pg_backup.sql');
+      if (fs.existsSync(legacySqlPath)) fs.unlinkSync(legacySqlPath);
+    } catch {}
 
     const userHome = os.homedir();
     const docsDir =
@@ -257,10 +271,10 @@ function writeServerSidePostgresBackup(dataDir: string, sqlContent: string, reas
     try {
       if (!fs.existsSync(docsDir)) fs.mkdirSync(docsDir, { recursive: true });
       if (fs.existsSync(docsDir)) {
-        fs.writeFileSync(path.join(docsDir, filename), sqlContent, 'utf8');
+        fs.writeFileSync(path.join(docsDir, filename), archiveBuf);
         const files = fs
           .readdirSync(docsDir)
-          .filter((f) => f.startsWith('arka_pg_autobackup_') && f.endsWith('.sql'))
+          .filter((f) => f.startsWith('arka_backup_') && f.endsWith('.arkabak'))
           .sort();
         for (let i = 0; i < files.length - 30; i++) {
           try {
@@ -272,13 +286,24 @@ function writeServerSidePostgresBackup(dataDir: string, sqlContent: string, reas
 
     const localFiles = fs
       .readdirSync(backupDir)
-      .filter((f) => f.startsWith('arka_pg_autobackup_') && f.endsWith('.sql'))
+      .filter((f) => f.startsWith('arka_backup_') && f.endsWith('.arkabak'))
       .sort();
     for (let i = 0; i < localFiles.length - 30; i++) {
       try {
         fs.unlinkSync(path.join(backupDir, localFiles[i]));
       } catch {}
     }
+  } catch (err: any) {
+    console.warn('Compact archival backup notice:', err?.message);
+  }
+}
+
+function writeServerSidePostgresBackup(dataDir: string, sqlContent: string, reason: string = 'manual') {
+  if (!sqlContent || typeof sqlContent !== 'string') return;
+  try {
+    const parsedData = parsePostgresSqlDumpToDataObject(sqlContent);
+    const archiveBuf = encodeArkaBackupArchive(parsedData, 1, 0);
+    writeServerSideCompactBackup(dataDir, archiveBuf, reason);
   } catch (err: any) {
     console.warn('PostgreSQL archival backup notice:', err?.message);
   }
@@ -318,8 +343,8 @@ async function runScheduledPostgresAutoBackup(
   }
   isAutoBackupRunning = true;
   try {
-    const bundle = await exportPostgresSqlDumpFromPg();
-    const s = Array.isArray(bundle.data?.settings) ? bundle.data.settings[0] : null;
+    const exported = await exportFullDatabaseFromPg();
+    const s = Array.isArray(exported.data?.settings) ? exported.data.settings[0] : null;
     if (!s || !s.autoBackupEnabled) {
       return { executed: false, reason: 'disabled' };
     }
@@ -338,18 +363,29 @@ async function runScheduledPostgresAutoBackup(
       }
     }
 
-    writeServerSidePostgresBackup(dataDir, bundle.sql, 'auto_interval');
+    const archiveBuf = encodeArkaBackupArchive(
+      exported.data,
+      exported.meta.rev,
+      exported.meta.lastRawResetRev
+    );
+    const counts = getArchiveCounts(exported.data);
+    writeServerSideCompactBackup(dataDir, archiveBuf, 'auto_interval');
 
     const pad = (n: number) => String(n).padStart(2, '0');
     const now = new Date();
     const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}`;
-    const fileName = `arka_pg_backup_${stamp}.sql`;
-    const caption = buildPostgresBotCaption(
-      s.restaurantName || 'آرکا',
-      bundle.counts,
-      bundle.rev,
-      `ارسال خودکار PostgreSQL (${intervalHours} ساعته)`
-    );
+    const fileName = `arka_backup_${stamp}.arkabak`;
+    const sizeText =
+      archiveBuf.length >= 1024 * 1024
+        ? `${(archiveBuf.length / (1024 * 1024)).toFixed(2)} MB`
+        : `${Math.max(1, Math.round(archiveBuf.length / 1024))} KB`;
+    const caption =
+      buildPostgresBotCaption(
+        s.restaurantName || 'آرکا',
+        counts,
+        exported.meta.rev,
+        `ارسال خودکار فوق‌فشرده (${intervalHours} ساعته)`
+      ) + `\n📦 حجم فایل فشرده: ${sizeText}`;
 
     const results: string[] = [];
     let anyBotSuccess = false;
@@ -364,12 +400,12 @@ async function runScheduledPostgresAutoBackup(
           s.baleChatId.trim(),
           caption,
           fileName,
-          bundle.sql,
+          archiveBuf,
           'bale',
-          'application/sql; charset=utf-8'
+          'application/octet-stream'
         ).then((r) => {
           if (r.ok) anyBotSuccess = true;
-          results.push(r.ok ? '✅ بکاپ PostgreSQL به بله ارسال شد' : `⚠️ بله: ${r.error}`);
+          results.push(r.ok ? `✅ بکاپ فشرده (${sizeText}) به بله ارسال شد` : `⚠️ بله: ${r.error}`);
         })
       );
     }
@@ -381,12 +417,12 @@ async function runScheduledPostgresAutoBackup(
           s.telegramChatId.trim(),
           caption,
           fileName,
-          bundle.sql,
+          archiveBuf,
           'telegram',
-          'application/sql; charset=utf-8'
+          'application/octet-stream'
         ).then((r) => {
           if (r.ok) anyBotSuccess = true;
-          results.push(r.ok ? '✅ بکاپ PostgreSQL به تلگرام ارسال شد' : `⚠️ تلگرام: ${r.error}`);
+          results.push(r.ok ? `✅ بکاپ فشرده (${sizeText}) به تلگرام ارسال شد` : `⚠️ تلگرام: ${r.error}`);
         })
       );
     }
@@ -394,7 +430,7 @@ async function runScheduledPostgresAutoBackup(
     if (tasks.length > 0) {
       await Promise.all(tasks);
     } else {
-      results.push('💾 بکاپ خودکار PostgreSQL روی سرور ذخیره شد.');
+      results.push(`💾 بکاپ خودکار فوق‌فشرده (${sizeText}) روی سرور ذخیره شد.`);
     }
 
     if (!hasBale && !hasTelegram) {
@@ -706,6 +742,110 @@ async function startServer() {
     }
   });
 
+  // Ultra-compressed lossless ARKABAK2 Archive Export (.arkabak)
+  app.get('/api/db/export-archive', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const exported = await exportFullDatabaseFromPg();
+      const archiveBuf = encodeArkaBackupArchive(
+        exported.data,
+        exported.meta.rev,
+        exported.meta.lastRawResetRev
+      );
+      const counts = getArchiveCounts(exported.data);
+      writeServerSideCompactBackup(dataDir, archiveBuf, 'manual_export');
+
+      res.setHeader('Cache-Control', 'no-cache, no-store');
+      if (req.query.download === '1') {
+        const stamp = new Date().toISOString().split('T')[0];
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('Content-Disposition', `attachment; filename="arka_backup_${stamp}.arkabak"`);
+        res.send(archiveBuf);
+        return;
+      }
+
+      res.json({
+        ok: true,
+        engine: 'postgresql',
+        format: 'arkabak2',
+        rev: exported.meta.rev,
+        counts,
+        sizeBytes: archiveBuf.length,
+        archiveBase64: archiveBuf.toString('base64'),
+        serverTimeMs: Date.now(),
+      });
+    } catch (error) {
+      console.error('Error in GET /api/db/export-archive:', error);
+      res.status(500).json({ ok: false, error: 'خطا در تهیه بکاپ فوق‌فشرده از پایگاه داده.' });
+    }
+  });
+
+  // Safe Restore from Ultra-Compressed Archive (.arkabak / .gz / .sql / .json)
+  app.post('/api/db/restore-archive', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      if (!req.user?.isAdmin && !req.user?.permissions?.includes('settings')) {
+        res.status(403).json({ ok: false, error: 'فقط مدیر سیستم مجاز به بازیابی فایل پشتیبان است.' });
+        return;
+      }
+      const archiveBase64 = req.body?.archiveBase64;
+      if (typeof archiveBase64 !== 'string' || !archiveBase64.trim()) {
+        res.status(400).json({ ok: false, error: 'فایل پشتیبان فشرده ارسال نشده است.' });
+        return;
+      }
+
+      const rawBuf = Buffer.from(archiveBase64, 'base64');
+      let parsedData: Record<string, any>;
+
+      if (isArkaBackupArchiveBuffer(rawBuf)) {
+        try {
+          parsedData = decodeArkaBackupArchive(rawBuf).data;
+        } catch {
+          // If it's a gzipped .sql file
+          const zlib = await import('zlib');
+          const txt = zlib.gunzipSync(rawBuf).toString('utf8');
+          parsedData = parsePostgresSqlDumpToDataObject(txt);
+        }
+      } else {
+        const text = rawBuf.toString('utf8').trim();
+        if (text.startsWith('{') || text.startsWith('[')) {
+          const obj = JSON.parse(text);
+          parsedData = obj?.data && typeof obj.data === 'object' ? obj.data : obj;
+        } else {
+          parsedData = parsePostgresSqlDumpToDataObject(text);
+        }
+      }
+
+      try {
+        const preExp = await exportFullDatabaseFromPg();
+        writeServerSideCompactBackup(
+          dataDir,
+          encodeArkaBackupArchive(preExp.data, preExp.meta.rev, preExp.meta.lastRawResetRev),
+          'pre_restore_safety'
+        );
+      } catch {}
+
+      const result = await rawResetDatabaseInPg(parsedData, { explicitFactoryReset: false });
+      const postExp = await exportFullDatabaseFromPg();
+      writeServerSideCompactBackup(
+        dataDir,
+        encodeArkaBackupArchive(postExp.data, postExp.meta.rev, postExp.meta.lastRawResetRev),
+        'post_archive_restore'
+      );
+
+      res.json({
+        ok: true,
+        rev: result.rev,
+        counts: getArchiveCounts(postExp.data),
+        serverTimeMs: Date.now(),
+      });
+    } catch (error: any) {
+      console.error('Error in POST /api/db/restore-archive:', error);
+      res.status(400).json({
+        ok: false,
+        error: error?.message || 'خطا در بازگردانی فایل پشتیبان فشرده.',
+      });
+    }
+  });
+
   // Safe Allowlisted PostgreSQL SQL Backup Restore (.sql)
   app.post('/api/db/restore-sql', requireAuth, async (req: AuthRequest, res) => {
     try {
@@ -724,19 +864,27 @@ async function startServer() {
 
       // 2. Archive current PostgreSQL state before replacing
       try {
-        const currentBundle = await exportPostgresSqlDumpFromPg();
-        writeServerSidePostgresBackup(dataDir, currentBundle.sql, 'pre_restore_safety');
+        const preExp = await exportFullDatabaseFromPg();
+        writeServerSideCompactBackup(
+          dataDir,
+          encodeArkaBackupArchive(preExp.data, preExp.meta.rev, preExp.meta.lastRawResetRev),
+          'pre_restore_safety'
+        );
       } catch {}
 
       // 3. Atomically restore into PostgreSQL via parameterized Drizzle transaction
       const result = await rawResetDatabaseInPg(parsedData, { explicitFactoryReset: false });
-      const postBundle = await exportPostgresSqlDumpFromPg();
-      writeServerSidePostgresBackup(dataDir, postBundle.sql, 'post_sql_restore');
+      const postExp = await exportFullDatabaseFromPg();
+      writeServerSideCompactBackup(
+        dataDir,
+        encodeArkaBackupArchive(postExp.data, postExp.meta.rev, postExp.meta.lastRawResetRev),
+        'post_sql_restore'
+      );
 
       res.json({
         ok: true,
         rev: result.rev,
-        counts: postBundle.counts,
+        counts: getArchiveCounts(postExp.data),
         serverTimeMs: Date.now(),
       });
     } catch (error: any) {
@@ -892,48 +1040,60 @@ async function startServer() {
         return;
       }
 
-      // Always export 100% authoritative PostgreSQL SQL backup directly from PostgreSQL
-      const bundle = await exportPostgresSqlDumpFromPg();
-      writeServerSidePostgresBackup(dataDir, bundle.sql, `bot_${safePlatform}`);
-
-      const s = Array.isArray(bundle.data?.settings) ? bundle.data.settings[0] : null;
-      const caption = buildPostgresBotCaption(
-        String(s?.restaurantName || 'آرکا'),
-        bundle.counts,
-        bundle.rev,
-        String(triggerLabel || 'ارسال بکاپ از پایگاه داده PostgreSQL')
+      // Always export 100% authoritative ultra-compressed ARKABAK2 backup directly from PostgreSQL
+      const exported = await exportFullDatabaseFromPg();
+      const archiveBuf = encodeArkaBackupArchive(
+        exported.data,
+        exported.meta.rev,
+        exported.meta.lastRawResetRev
       );
+      const counts = getArchiveCounts(exported.data);
+      writeServerSideCompactBackup(dataDir, archiveBuf, `bot_${safePlatform}`);
+
+      const s = Array.isArray(exported.data?.settings) ? exported.data.settings[0] : null;
+      const sizeText =
+        archiveBuf.length >= 1024 * 1024
+          ? `${(archiveBuf.length / (1024 * 1024)).toFixed(2)} MB`
+          : `${Math.max(1, Math.round(archiveBuf.length / 1024))} KB`;
+      const caption =
+        buildPostgresBotCaption(
+          String(s?.restaurantName || 'آرکا'),
+          counts,
+          exported.meta.rev,
+          String(triggerLabel || 'ارسال بکاپ فوق‌فشرده از پایگاه داده PostgreSQL')
+        ) + `\n📦 حجم فایل فشرده: ${sizeText}`;
 
       const pad = (n: number) => String(n).padStart(2, '0');
       const now = new Date();
       const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}`;
-      const sqlFileName = `arka_pg_backup_${stamp}.sql`;
+      const archiveFileName = `arka_backup_${stamp}.arkabak`;
 
       const result = await sendBotMessageNode(
         cleanToken,
         cleanChatId,
         caption,
-        sqlFileName,
-        bundle.sql,
+        archiveFileName,
+        archiveBuf,
         safePlatform,
-        'application/sql; charset=utf-8'
+        'application/octet-stream'
       );
 
       if (result.ok) {
         writeAutoBackupLastSentMs(dataDir, Date.now());
-        const statusMsg = `✅ بکاپ PostgreSQL (${bundle.counts.orders} فاکتور) به ${safePlatform === 'bale' ? 'بله' : 'تلگرام'} ارسال شد.`;
+        const statusMsg = `✅ بکاپ فوق‌فشرده (${counts.orders} فاکتور — ${sizeText}) به ${safePlatform === 'bale' ? 'بله' : 'تلگرام'} ارسال شد.`;
         await updateAutoBackupStatusInPg(statusMsg, now.toLocaleString('fa-IR'));
       }
 
       res.json({
         ...result,
         engine: 'postgresql',
-        counts: bundle.counts,
-        rev: bundle.rev,
+        counts,
+        sizeBytes: archiveBuf.length,
+        rev: exported.meta.rev,
       });
     } catch (error) {
       console.error('Error in POST /api/send-bot-backup:', error);
-      res.status(500).json({ ok: false, error: 'خطا در ارسال فایل پشتیبان PostgreSQL به پیام‌رسان.' });
+      res.status(500).json({ ok: false, error: 'خطا در ارسال فایل پشتیبان فشرده به پیام‌رسان.' });
     }
   });
 

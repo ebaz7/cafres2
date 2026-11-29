@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
+const zlib = require('zlib');
 
 const DIST_DIR = process.env.ARKA_DIST_DIR || path.join(__dirname, 'dist');
 const DATA_DIR = process.env.ARKA_DATA_DIR || path.join(__dirname, 'data');
@@ -84,10 +85,11 @@ function triggerServerSideAutoBackup(reason = 'exit') {
     const parsed = JSON.parse(raw);
     repairExcessZeroInflationOnDataObject(parsed, Date.now());
 
-    const sqlDump = generatePostgresSqlDumpCjs(parsed, typeof currentRev === 'number' ? currentRev : 1);
+    const revNum = typeof currentRev === 'number' ? currentRev : 1;
+    const archiveBuf = encodeArkaBackupArchiveCjs(parsed, revNum, typeof lastRawResetRev === 'number' ? lastRawResetRev : 0);
     const dateStr = new Date().toISOString().replace(/[:.]/g, '-');
     const safeReason = String(reason || 'auto').replace(/[^a-zA-Z0-9_-]/g, '_');
-    const fileName = `arka_pg_autobackup_${dateStr}_${safeReason}.sql`;
+    const fileName = `arka_backup_${dateStr}_${safeReason}.arkabak`;
 
     const savedPaths = [];
     const targets = [BACKUP_DIR, getDefaultUserBackupDir()];
@@ -99,33 +101,34 @@ function triggerServerSideAutoBackup(reason = 'exit') {
           fs.mkdirSync(targetDir, { recursive: true });
         }
         const filePath = path.join(targetDir, fileName);
-        fs.writeFileSync(filePath, sqlDump, 'utf8');
+        fs.writeFileSync(filePath, archiveBuf);
         savedPaths.push(filePath);
 
-        // Save latest_pg_backup.sql
-        fs.writeFileSync(path.join(targetDir, 'latest_pg_backup.sql'), sqlDump, 'utf8');
+        fs.writeFileSync(path.join(targetDir, 'latest_pg_backup.arkabak'), archiveBuf);
+        try {
+          const oldSql = path.join(targetDir, 'latest_pg_backup.sql');
+          if (fs.existsSync(oldSql)) fs.unlinkSync(oldSql);
+        } catch {}
 
-        // Rotate: keep the last 30 PostgreSQL .sql backups in this folder
+        // Rotate: keep the last 30 ultra-compressed backups in this folder
         const existingFiles = fs.readdirSync(targetDir)
-          .filter((f) => f.startsWith('arka_pg_autobackup_') && f.endsWith('.sql'))
+          .filter((f) => f.startsWith('arka_backup_') && f.endsWith('.arkabak'))
           .map((f) => ({ name: f, path: path.join(targetDir, f), time: fs.statSync(path.join(targetDir, f)).mtimeMs }))
           .sort((a, b) => b.time - a.time);
 
         if (existingFiles.length > 30) {
           for (let i = 30; i < existingFiles.length; i++) {
-            try {
-              fs.unlinkSync(existingFiles[i].path);
-            } catch {}
+            try { fs.unlinkSync(existingFiles[i].path); } catch {}
           }
         }
       } catch (e) {
-        console.warn('[-] PostgreSQL backup write to directory error:', targetDir, e.message);
+        console.warn('[-] Compact backup write to directory error:', targetDir, e.message);
       }
     }
-    console.log(`[✔] PostgreSQL Auto-backup (.sql) on ${reason} completed: ${savedPaths.join(' , ')}`);
+    console.log(`[✔] Compact Auto-backup (.arkabak, ${(archiveBuf.length / 1024).toFixed(1)} KB) on ${reason} completed: ${savedPaths.join(' , ')}`);
     return savedPaths;
   } catch (err) {
-    console.warn('[-] PostgreSQL Auto-backup error:', err.message);
+    console.warn('[-] Compact Auto-backup error:', err.message);
     return [];
   }
 }
@@ -319,7 +322,338 @@ function generatePostgresSqlDumpCjs(dataObj, revNum) {
   return lines.join('\n');
 }
 
-function sendBotMessageNode(token, chatId, caption, fileName, fileContent, hostDomain, contentType = 'application/sql; charset=utf-8') {
+const ARCHIVE_ACCOUNT_NAME_BY_CODE = new Map([
+  ['101', 'صندوق نقدی'],
+  ['102', 'بانک / کارتخوان'],
+  ['103', 'حساب‌های دریافتنی (بدهکاران)'],
+  ['104', 'اسناد دریافتنی (چک‌های مشتریان)'],
+  ['105', 'موجودی کالا و مواد اولیه'],
+  ['201', 'حساب‌های پرداختنی (بستانکاران)'],
+  ['202', 'اسناد پرداختنی (چک‌های صادر شده)'],
+  ['203', 'حقوق و دستمزد پرداختنی'],
+  ['301', 'سرمایه اولیه و تعدیلات'],
+  ['401', 'فروش غذا و منوی رستوران'],
+  ['402', 'فروش پکیج سلف سرویس'],
+  ['501', 'بهای تمام شده کالای فروش رفته'],
+  ['601', 'هزینه حقوق و دستمزد'],
+  ['602', 'هزینه اجاره و شارژ'],
+  ['603', 'هزینه‌های عمومی و متفرقه'],
+]);
+const ARCHIVE_MAGIC_CJS = Buffer.from('ARKABAK2', 'ascii');
+const ARCHIVE_DELTA_INT_COLS = new Set(['id', 'invoiceNumber', 'voucherNumber', 'batchNumber', 'referenceId', '_updatedAtMs', 'personId', 'categoryId', 'materialId', 'menuItemId', 'bankId']);
+const ARCHIVE_DELTA_TS_COLS = new Set(['createdAt', 'updatedAt', 'date', 'closedAt', 'issueDate', 'dueDate', 'employmentStartDate']);
+
+function expectedAutoSaleLineDescCjs(code, refNum, bankName) {
+  if (code === '101') return `دریافت نقدی فاکتور #${refNum}`;
+  if (code === '102') return `دریافت کارتخوان (${bankName || ''}) فاکتور #${refNum}`;
+  if (code === '401') return `آیتم‌های اضافی فاکتور #${refNum}`;
+  if (code === '402') return `فیش سلف سرویس #${refNum}`;
+  if (code === '501') return `بهای تمام شده اتوماتیک فاکتور #${refNum}`;
+  if (code === '105') return `خروج مواد اولیه مصرفی فاکتور #${refNum}`;
+  return '';
+}
+
+function isExactIsoStringCjs(val) {
+  if (typeof val !== 'string' || val.length < 20 || val.length > 30) return false;
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/.test(val)) return false;
+  const ms = Date.parse(val);
+  return Number.isFinite(ms) && new Date(ms).toISOString() === val;
+}
+
+function compactRowLosslessCjs(table, row, matMap, menuMap) {
+  if (!row || typeof row !== 'object') return row;
+  const out = { ...row };
+  if (out._updatedAtMs && typeof out.updatedAt === 'string') {
+    const ms = Date.parse(out.updatedAt);
+    if (Number.isFinite(ms) && ms === Number(out._updatedAtMs)) delete out.updatedAt;
+  }
+  if (table === 'orders') {
+    if (out.customerPhone === '') delete out.customerPhone;
+    if (out.customerSubscriptionCode === '') delete out.customerSubscriptionCode;
+    if (out.customerAddress === '') delete out.customerAddress;
+    if (out.customerName === 'مهمان سلف سرویس') delete out.customerName;
+    if (out.discountType === 'none') delete out.discountType;
+    if (out.discountValue === 0) delete out.discountValue;
+    if (out.taxEnabled === false) {
+      delete out.taxEnabled;
+      if (out.taxPercentage === 9) delete out.taxPercentage;
+    }
+    if (out.taxAmount === 0) delete out.taxAmount;
+    const total = Number(out.total) || 0;
+    if (out.cashAmount === 0 && out.paymentMethod !== 'cash') delete out.cashAmount;
+    else if (out.paymentMethod === 'cash' && out.cashAmount === total) delete out.cashAmount;
+    if (out.cardAmount === 0 && out.paymentMethod !== 'card') delete out.cardAmount;
+    else if (out.paymentMethod === 'card' && out.cardAmount === total) delete out.cardAmount;
+    if (out.status === 'paid') delete out.status;
+    if (out.invoiceMode === 'self_service') delete out.invoiceMode;
+    if (out.selfServiceDrinkNote === '') delete out.selfServiceDrinkNote;
+    if (out.selfServiceHalfPriceGuests === 0) delete out.selfServiceHalfPriceGuests;
+    if (out.selfServiceHalfPriceUnitPrice === 0) delete out.selfServiceHalfPriceUnitPrice;
+    if (Array.isArray(out.items)) {
+      const canTuple = out.items.every((it) => it && typeof it === 'object' && !Array.isArray(it) && Object.keys(it).every((k) => k === 'menuItemId' || k === 'name' || k === 'price' || k === 'quantity'));
+      if (canTuple) {
+        out.items = out.items.map((it) => {
+          const m = menuMap.get(Number(it.menuItemId));
+          return [it.menuItemId ?? -1, m && m.name === it.name ? null : (it.name ?? ''), Number(it.price) || 0, Number(it.quantity) || 0];
+        });
+        out._itT = 1;
+      }
+    }
+  } else if (table === 'journalVouchers') {
+    if (out.type === 'auto_sale' && out.referenceId && out.description === `سند اتوماتیک فیش سلف سرویس #${out.referenceId}`) delete out.description;
+    if (Array.isArray(out.lines)) {
+      const canTuple = out.lines.every((l) => l && typeof l === 'object' && !Array.isArray(l) && Object.keys(l).every((k) => k === 'accountCode' || k === 'accountName' || k === 'debit' || k === 'credit' || k === 'description'));
+      if (canTuple) {
+        out.lines = out.lines.map((l) => {
+          const code = String(l.accountCode || '');
+          const stdName = ARCHIVE_ACCOUNT_NAME_BY_CODE.get(code);
+          const expDesc = out.type === 'auto_sale' && out.referenceId ? expectedAutoSaleLineDescCjs(code, out.referenceId, out.bankName) : '';
+          return [code, Number(l.debit) || 0, Number(l.credit) || 0, expDesc && l.description === expDesc ? null : (l.description ?? ''), stdName && stdName === l.accountName ? null : (l.accountName ?? '')];
+        });
+        out._lnT = 1;
+      }
+    }
+  } else if (table === 'inventoryTransactions') {
+    if (out.balanceQtyAfter === 0) delete out.balanceQtyAfter;
+    if (out.balanceValueAfter === 0) delete out.balanceValueAfter;
+    const mat = matMap.get(Number(out.materialId));
+    if (mat) {
+      if (out.materialName === mat.name) delete out.materialName;
+      if (out.unit === mat.unit) delete out.unit;
+    }
+    const m = String(out.description || '').match(/^مصرف اتوماتیک فیش سلف سرویس #(\d+) \((\d+(?:\.\d+)?) نفر\)$/);
+    if (m && Number(m[2]) === (Number(out.quantity) || 1)) {
+      out._ssRef = Number(m[1]);
+      delete out.description;
+    }
+  }
+  return out;
+}
+
+function expandRowLosslessCjs(table, row, matMap, menuMap) {
+  if (!row || typeof row !== 'object') return row;
+  const out = { ...row };
+  if (!out.updatedAt && out._updatedAtMs) out.updatedAt = new Date(Number(out._updatedAtMs)).toISOString();
+  if (table === 'orders') {
+    if (out.customerPhone === undefined) out.customerPhone = '';
+    if (out.customerSubscriptionCode === undefined) out.customerSubscriptionCode = '';
+    if (out.customerAddress === undefined) out.customerAddress = '';
+    if (out.discountType === undefined) out.discountType = 'none';
+    if (out.discountValue === undefined) out.discountValue = 0;
+    if (out.taxEnabled === undefined) out.taxEnabled = false;
+    if (out.taxPercentage === undefined) out.taxPercentage = 9;
+    if (out.taxAmount === undefined) out.taxAmount = 0;
+    if (out.status === undefined) out.status = 'paid';
+    if (out.invoiceMode === undefined) out.invoiceMode = 'self_service';
+    if (out.selfServiceDrinkNote === undefined) out.selfServiceDrinkNote = '';
+    if (out.selfServiceHalfPriceGuests === undefined) out.selfServiceHalfPriceGuests = 0;
+    if (out.selfServiceHalfPriceUnitPrice === undefined) out.selfServiceHalfPriceUnitPrice = 0;
+    if (out.customerName === undefined) {
+      out.customerName = out.invoiceMode === 'self_service' && (Number(out.selfServiceGuests) || 0) > 0 ? 'مهمان سلف سرویس' : 'فروش نوشیدنی / متفرقه';
+    }
+    const total = Number(out.total) || 0;
+    if (out.cashAmount === undefined) out.cashAmount = out.paymentMethod === 'cash' ? total : 0;
+    if (out.cardAmount === undefined) out.cardAmount = out.paymentMethod === 'card' || !out.paymentMethod ? total : 0;
+    if (out._itT && Array.isArray(out.items)) {
+      out.items = out.items.map((t) => {
+        if (!Array.isArray(t)) return t;
+        const m = menuMap.get(Number(t[0]));
+        return { menuItemId: t[0], name: t[1] === null ? (m && m.name) || '' : t[1], price: t[2], quantity: t[3] };
+      });
+      delete out._itT;
+    }
+  } else if (table === 'journalVouchers') {
+    if (!out.description && out.type === 'auto_sale' && out.referenceId) out.description = `سند اتوماتیک فیش سلف سرویس #${out.referenceId}`;
+    if (out._lnT && Array.isArray(out.lines)) {
+      out.lines = out.lines.map((t) => {
+        if (!Array.isArray(t)) return t;
+        const code = String(t[0] || '');
+        const resolvedName = t[4] === null ? (ARCHIVE_ACCOUNT_NAME_BY_CODE.get(code) || '') : t[4];
+        const resolvedDesc = t[3] === null && out.type === 'auto_sale' && out.referenceId ? expectedAutoSaleLineDescCjs(code, out.referenceId, out.bankName) : (t[3] || '');
+        return { accountCode: code, accountName: resolvedName, debit: Number(t[1]) || 0, credit: Number(t[2]) || 0, description: resolvedDesc };
+      });
+      delete out._lnT;
+    }
+  } else if (table === 'inventoryTransactions') {
+    if (out.balanceQtyAfter === undefined) out.balanceQtyAfter = 0;
+    if (out.balanceValueAfter === undefined) out.balanceValueAfter = 0;
+    const mat = matMap.get(Number(out.materialId));
+    if (out.materialName === undefined && mat && mat.name) out.materialName = mat.name;
+    if (out.unit === undefined && mat && mat.unit) out.unit = mat.unit;
+    if (out.description === undefined && out._ssRef) {
+      out.description = `مصرف اتوماتیک فیش سلف سرویس #${out._ssRef} (${out.quantity || 1} نفر)`;
+      delete out._ssRef;
+    }
+  }
+  return out;
+}
+
+function encodeArkaBackupArchiveCjs(rawData, rev = 1, lastResetRev = 0) {
+  const data = rawData && typeof rawData === 'object' ? rawData : {};
+  const matMap = new Map(Array.isArray(data.rawMaterials) ? data.rawMaterials.map((m) => [Number(m.id), m]) : []);
+  const menuMap = new Map(Array.isArray(data.menuItems) ? data.menuItems.map((m) => [Number(m.id), m]) : []);
+  const dict = [];
+  const dictMap = new Map();
+  const intern = (s) => {
+    const ex = dictMap.get(s);
+    if (ex !== undefined) return ex;
+    const idx = dict.length;
+    dict.push(s);
+    dictMap.set(s, idx);
+    return idx;
+  };
+  const tablesPayload = {};
+  for (const table of ALL_SYNC_TABLES) {
+    const rawRows = Array.isArray(data[table]) ? data[table] : [];
+    if (rawRows.length === 0) continue;
+    const compactedRows = rawRows.map((r) => compactRowLosslessCjs(table, r, matMap, menuMap));
+    const colSet = new Set();
+    for (const r of compactedRows) {
+      if (r && typeof r === 'object') for (const k of Object.keys(r)) colSet.add(k);
+    }
+    const cols = Array.from(colSet);
+    const modes = [];
+    const colArrays = [];
+    for (const col of cols) {
+      const vals = compactedRows.map((r) => (r && col in r ? r[col] : undefined));
+      if (ARCHIVE_DELTA_INT_COLS.has(col) && vals.every((v) => v === undefined || v === null || (typeof v === 'number' && Number.isSafeInteger(v)))) {
+        modes.push('d');
+        let prev = 0;
+        colArrays.push(vals.map((v) => {
+          if (v === undefined) return null;
+          if (v === null) return 'n';
+          const delta = v - prev;
+          prev = v;
+          return delta;
+        }));
+        continue;
+      }
+      if (ARCHIVE_DELTA_TS_COLS.has(col) && vals.every((v) => v === undefined || v === null || isExactIsoStringCjs(v))) {
+        modes.push('ts');
+        let prevMs = 0;
+        colArrays.push(vals.map((v) => {
+          if (v === undefined) return null;
+          if (v === null) return 'n';
+          const ms = Date.parse(v);
+          const delta = ms - prevMs;
+          prevMs = ms;
+          return delta;
+        }));
+        continue;
+      }
+      if (vals.every((v) => v === undefined || v === null || typeof v === 'string')) {
+        modes.push('s');
+        colArrays.push(vals.map((v) => (v === undefined ? -1 : v === null ? -2 : intern(v))));
+        continue;
+      }
+      modes.push('r');
+      colArrays.push(vals.map((v) => (v === undefined ? null : v)));
+    }
+    tablesPayload[table] = { cols, modes, data: colArrays };
+  }
+  const envelope = {
+    v: 2,
+    rev: Number(rev) || 1,
+    lastRawResetRev: Number(lastResetRev) || 0,
+    exportedAt: new Date().toISOString(),
+    dict,
+    tables: tablesPayload,
+    deletedRecordsV3: data.deletedRecordsV3 && typeof data.deletedRecordsV3 === 'object' ? data.deletedRecordsV3 : {},
+  };
+  const jsonBuf = Buffer.from(JSON.stringify(envelope), 'utf8');
+  if (typeof zlib.brotliCompressSync === 'function') {
+    const compressed = zlib.brotliCompressSync(jsonBuf, {
+      params: {
+        [zlib.constants.BROTLI_PARAM_QUALITY]: 9,
+        [zlib.constants.BROTLI_PARAM_LGWIN]: 24,
+        [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_TEXT,
+      },
+    });
+    return Buffer.concat([ARCHIVE_MAGIC_CJS, Buffer.from('B', 'ascii'), compressed]);
+  }
+  const compressed = zlib.gzipSync(jsonBuf, { level: 9 });
+  return Buffer.concat([ARCHIVE_MAGIC_CJS, Buffer.from('G', 'ascii'), compressed]);
+}
+
+function isArkaBackupArchiveBufferCjs(buf) {
+  return Buffer.isBuffer(buf) && buf.length >= 10 && (buf.subarray(0, 8).equals(ARCHIVE_MAGIC_CJS) || (buf[0] === 0x1f && buf[1] === 0x8b));
+}
+
+function decodeArkaBackupArchiveCjs(buf) {
+  let jsonStr = '';
+  if (buf.length >= 10 && buf.subarray(0, 8).equals(ARCHIVE_MAGIC_CJS)) {
+    const method = String.fromCharCode(buf[8]);
+    const body = buf.subarray(9);
+    jsonStr = method === 'B' ? zlib.brotliDecompressSync(body).toString('utf8') : zlib.gunzipSync(body).toString('utf8');
+  } else if (buf[0] === 0x1f && buf[1] === 0x8b) {
+    jsonStr = zlib.gunzipSync(buf).toString('utf8');
+  } else {
+    jsonStr = buf.toString('utf8');
+  }
+  const parsed = JSON.parse(jsonStr);
+  if (parsed.v !== 2 || !parsed.tables) {
+    const legacy = parsed.data && typeof parsed.data === 'object' ? parsed.data : parsed;
+    return { data: legacy, rev: Number(parsed.rev) || 1, lastRawResetRev: Number(parsed.lastRawResetRev) || 0 };
+  }
+  const dict = Array.isArray(parsed.dict) ? parsed.dict : [];
+  const data = { version: 8, exportedAt: parsed.exportedAt || new Date().toISOString(), deletedRecordsV3: parsed.deletedRecordsV3 || {} };
+  for (const t of ALL_SYNC_TABLES) data[t] = [];
+  for (const table of ALL_SYNC_TABLES) {
+    const tbl = parsed.tables[table];
+    if (!tbl || !Array.isArray(tbl.cols) || !Array.isArray(tbl.data) || tbl.data.length === 0) continue;
+    const cols = tbl.cols;
+    const modes = tbl.modes || [];
+    const colArrays = tbl.data;
+    const rowCount = (colArrays[0] && colArrays[0].length) || 0;
+    const rows = Array.from({ length: rowCount }, () => ({}));
+    for (let c = 0; c < cols.length; c++) {
+      const colName = cols[c];
+      const mode = modes[c] || 'r';
+      const arr = colArrays[c] || [];
+      if (mode === 'd') {
+        let prev = 0;
+        for (let r = 0; r < rowCount; r++) {
+          const val = arr[r];
+          if (val === null || val === undefined) continue;
+          if (val === 'n') rows[r][colName] = null;
+          else { prev += Number(val); rows[r][colName] = prev; }
+        }
+      } else if (mode === 'ts') {
+        let prevMs = 0;
+        for (let r = 0; r < rowCount; r++) {
+          const val = arr[r];
+          if (val === null || val === undefined) continue;
+          if (val === 'n') rows[r][colName] = null;
+          else { prevMs += Number(val); rows[r][colName] = new Date(prevMs).toISOString(); }
+        }
+      } else if (mode === 's') {
+        for (let r = 0; r < rowCount; r++) {
+          const idx = arr[r];
+          if (idx === -1 || idx === undefined) continue;
+          if (idx === -2) rows[r][colName] = null;
+          else if (typeof idx === 'number' && idx >= 0 && idx < dict.length) rows[r][colName] = dict[idx];
+          else if (typeof idx === 'string') rows[r][colName] = idx;
+        }
+      } else {
+        for (let r = 0; r < rowCount; r++) {
+          const val = arr[r];
+          if (val !== null && val !== undefined) rows[r][colName] = val;
+        }
+      }
+    }
+    data[table] = rows;
+  }
+  const matMap = new Map(Array.isArray(data.rawMaterials) ? data.rawMaterials.map((m) => [Number(m.id), m]) : []);
+  const menuMap = new Map(Array.isArray(data.menuItems) ? data.menuItems.map((m) => [Number(m.id), m]) : []);
+  for (const table of ALL_SYNC_TABLES) {
+    if (Array.isArray(data[table]) && data[table].length > 0) {
+      data[table] = data[table].map((row) => expandRowLosslessCjs(table, row, matMap, menuMap));
+    }
+  }
+  return { data, rev: Number(parsed.rev) || 1, lastRawResetRev: Number(parsed.lastRawResetRev) || 0 };
+}
+
+function sendBotMessageNode(token, chatId, caption, fileName, fileContent, hostDomain, contentType = 'application/octet-stream') {
   return new Promise((resolve) => {
     let settled = false;
     const finish = (val) => {
@@ -330,7 +664,7 @@ function sendBotMessageNode(token, chatId, caption, fileName, fileContent, hostD
 
     const boundary = '----WebKitFormBoundary' + Math.random().toString(36).substring(2);
     const host = hostDomain.replace(/^https?:\/\//, '').replace(/\/.*$/, '');
-    const safeName = path.basename(String(fileName || 'arka_pg_backup.sql')).replace(/\.json$/i, '.sql');
+    const safeName = path.basename(String(fileName || 'arka_backup.arkabak'));
 
     let bodyHead = '';
     bodyHead += `--${boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n${chatId}\r\n`;
@@ -338,7 +672,7 @@ function sendBotMessageNode(token, chatId, caption, fileName, fileContent, hostD
     bodyHead += `--${boundary}\r\nContent-Disposition: form-data; name="document"; filename="${safeName}"\r\nContent-Type: ${contentType}\r\n\r\n`;
 
     const bodyTail = `\r\n--${boundary}--\r\n`;
-    const fileBuf = Buffer.from(fileContent, 'utf8');
+    const fileBuf = Buffer.isBuffer(fileContent) ? fileContent : Buffer.from(fileContent, 'utf8');
     const contentLength = Buffer.byteLength(bodyHead) + fileBuf.length + Buffer.byteLength(bodyTail);
 
     const req = https.request(
@@ -452,25 +786,26 @@ async function runScheduledPostgresAutoBackupCjs(forceIntervalBypass = false) {
       }
     }
 
-    const sqlDump = generatePostgresSqlDumpCjs(dataObj, currentRev);
-    try { fs.writeFileSync(path.join(DATA_DIR, 'latest_pg_backup.sql'), sqlDump, 'utf8'); } catch {}
+    const archiveBuf = encodeArkaBackupArchiveCjs(dataObj, currentRev, typeof lastRawResetRev === 'number' ? lastRawResetRev : 0);
+    try { fs.writeFileSync(path.join(DATA_DIR, 'latest_pg_backup.arkabak'), archiveBuf); } catch {}
     triggerServerSideAutoBackup(`auto_${intervalHours}h`);
 
     const pad = (n) => String(n).padStart(2, '0');
     const now = new Date();
     const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}`;
-    const fileName = `arka_pg_backup_${stamp}.sql`;
+    const fileName = `arka_backup_${stamp}.arkabak`;
+    const sizeText = archiveBuf.length >= 1024 * 1024 ? `${(archiveBuf.length / (1024 * 1024)).toFixed(2)} MB` : `${Math.max(1, Math.round(archiveBuf.length / 1024))} KB`;
     const counts = getBackupCountsCjs(dataObj);
     const nowStr = now.toLocaleString('fa-IR');
     const caption =
-      `🐘 فایل پشتیبان جامع PostgreSQL آرکا سیستم\n` +
+      `🐘 فایل پشتیبان جامع فوق‌فشرده آرکا سیستم\n` +
       `🏢 نام مجموعه: ${(s && s.restaurantName) || 'آرکا'}\n` +
       `⏰ زمان بکاپ: ${nowStr}\n` +
       `🔔 نوع ارسال: ارسال خودکار (${intervalHours} ساعته)\n` +
       `🧾 فاکتورها: ${counts.orders} | 📒 اسناد حسابداری: ${counts.journalVouchers}\n` +
       `📦 تراکنش انبار: ${counts.inventoryTransactions} | 🧮 بستن صندوق: ${counts.cashClosures}\n` +
       `🍽️ اقلام منو: ${counts.menuItems} | 🏦 بانک‌ها: ${counts.bankAccounts} | 👤 کاربران: ${counts.appUsers}\n` +
-      `🔖 نسخه دیتابیس: v${currentRev}`;
+      `📦 حجم فایل فشرده: ${sizeText} | 🔖 نسخه: v${currentRev}`;
 
     const hasBale = Boolean(s.baleBotToken && String(s.baleBotToken).trim() && s.baleChatId && String(s.baleChatId).trim());
     const hasTelegram = Boolean(s.telegramBotToken && String(s.telegramBotToken).trim() && s.telegramChatId && String(s.telegramChatId).trim());
@@ -486,12 +821,12 @@ async function runScheduledPostgresAutoBackupCjs(forceIntervalBypass = false) {
           String(s.baleChatId).trim(),
           caption,
           fileName,
-          sqlDump,
+          archiveBuf,
           'https://tapi.bale.ai',
-          'application/sql; charset=utf-8'
+          'application/octet-stream'
         ).then((r) => {
           if (r.ok) anyBotSuccess = true;
-          results.push(r.ok ? '✅ بکاپ SQL به بله ارسال شد' : `⚠️ بله: ${r.error}`);
+          results.push(r.ok ? `✅ بکاپ فشرده (${sizeText}) به بله ارسال شد` : `⚠️ بله: ${r.error}`);
         })
       );
     }
@@ -503,12 +838,12 @@ async function runScheduledPostgresAutoBackupCjs(forceIntervalBypass = false) {
           String(s.telegramChatId).trim(),
           caption,
           fileName,
-          sqlDump,
+          archiveBuf,
           'https://api.telegram.org',
-          'application/sql; charset=utf-8'
+          'application/octet-stream'
         ).then((r) => {
           if (r.ok) anyBotSuccess = true;
-          results.push(r.ok ? '✅ بکاپ SQL به تلگرام ارسال شد' : `⚠️ تلگرام: ${r.error}`);
+          results.push(r.ok ? `✅ بکاپ فشرده (${sizeText}) به تلگرام ارسال شد` : `⚠️ تلگرام: ${r.error}`);
         })
       );
     }
@@ -516,7 +851,7 @@ async function runScheduledPostgresAutoBackupCjs(forceIntervalBypass = false) {
     if (tasks.length > 0) {
       await Promise.all(tasks);
     } else {
-      results.push('💾 بکاپ خودکار SQL روی سرور ذخیره شد.');
+      results.push(`💾 بکاپ خودکار فوق‌فشرده (${sizeText}) روی سرور ذخیره شد.`);
     }
 
     if (!hasBale && !hasTelegram) {
@@ -1700,8 +2035,8 @@ function scheduleAsyncSqlSnapshotCjs(dataObj, rev) {
   pendingSqlSnapshotTimer = setTimeout(() => {
     pendingSqlSnapshotTimer = null;
     try {
-      const sqlSnapshot = generatePostgresSqlDumpCjs(dataObj, rev);
-      fs.writeFileSync(path.join(DATA_DIR, 'latest_pg_backup.sql'), sqlSnapshot, 'utf8');
+      const archiveBuf = encodeArkaBackupArchiveCjs(dataObj, rev, typeof lastRawResetRev === 'number' ? lastRawResetRev : 0);
+      fs.writeFileSync(path.join(DATA_DIR, 'latest_pg_backup.arkabak'), archiveBuf);
     } catch {}
   }, 4000);
 }
@@ -2104,11 +2439,8 @@ const server = http.createServer((req, res) => {
           if (payload.data) {
             const cleanData = { ...payload.data, deletedRecords: {}, deletedRecordsV3: {} };
             delete cleanData.deletedRecords;
-            const jsonContent = JSON.stringify(cleanData, null, 2);
+            const jsonContent = JSON.stringify(cleanData);
             fs.writeFileSync(DB_FILE, jsonContent, 'utf8');
-            try {
-              fs.writeFileSync(path.join(DATA_DIR, 'latest_db_backup.json'), jsonContent, 'utf8');
-            } catch (e) {}
           }
           currentRev += 1000;
           lastRawResetRev = currentRev;
@@ -2146,28 +2478,30 @@ const server = http.createServer((req, res) => {
           }
           if (!dataObj) {
             res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ ok: false, error: 'اطلاعات دیتابیس برای تهیه خروجی SQL یافت نشد.' }));
+            res.end(JSON.stringify({ ok: false, error: 'اطلاعات دیتابیس برای تهیه خروجی فشرده یافت نشد.' }));
             return;
           }
 
-          const sqlDump = generatePostgresSqlDumpCjs(dataObj, currentRev);
+          const archiveBuf = encodeArkaBackupArchiveCjs(dataObj, currentRev, typeof lastRawResetRev === 'number' ? lastRawResetRev : 0);
           const pad = (n) => String(n).padStart(2, '0');
           const now = new Date();
           const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}`;
-          const sqlFileName = fileName ? String(fileName).replace(/\.json$/i, '.sql') : `arka_pg_backup_${stamp}.sql`;
+          const archiveFileName = fileName ? String(fileName).replace(/\.(json|sql)$/i, '.arkabak') : `arka_backup_${stamp}.arkabak`;
           const s = Array.isArray(dataObj.settings) ? dataObj.settings[0] : {};
           const ordersCount = Array.isArray(dataObj.orders) ? dataObj.orders.length : 0;
           const vouchersCount = Array.isArray(dataObj.journalVouchers) ? dataObj.journalVouchers.length : 0;
+          const sizeText = archiveBuf.length >= 1024 * 1024 ? `${(archiveBuf.length / (1024 * 1024)).toFixed(2)} MB` : `${Math.max(1, Math.round(archiveBuf.length / 1024))} KB`;
           const finalCaption = caption || (
-            `🐘 فایل پشتیبان جامع PostgreSQL آرکا سیستم\n` +
+            `🐘 فایل پشتیبان جامع فوق‌فشرده آرکا سیستم\n` +
             `🏢 نام مجموعه: ${(s && s.restaurantName) || 'آرکا'}\n` +
-            `🔔 نوع ارسال: ${triggerLabel || 'ارسال بکاپ SQL'}\n` +
-            `🧾 فاکتورها: ${ordersCount} | 📒 اسناد حسابداری: ${vouchersCount}`
+            `🔔 نوع ارسال: ${triggerLabel || 'ارسال بکاپ فوق‌فشرده'}\n` +
+            `🧾 فاکتورها: ${ordersCount} | 📒 اسناد حسابداری: ${vouchersCount}\n` +
+            `📦 حجم فایل فشرده: ${sizeText}`
           );
 
-          try { fs.writeFileSync(path.join(DATA_DIR, 'latest_pg_backup.sql'), sqlDump, 'utf8'); } catch {}
+          try { fs.writeFileSync(path.join(DATA_DIR, 'latest_pg_backup.arkabak'), archiveBuf); } catch {}
 
-          const result = await sendBotMessageNode(token, chatId, finalCaption, sqlFileName, sqlDump, hostDomain, 'application/sql; charset=utf-8');
+          const result = await sendBotMessageNode(token, chatId, finalCaption, archiveFileName, archiveBuf, hostDomain, 'application/octet-stream');
           if (result && result.ok) {
             writeAutoBackupLastSentMsCjs(Date.now());
             lastAutoBackupFailCooldownMsCjs = 0;
@@ -2176,6 +2510,7 @@ const server = http.createServer((req, res) => {
           res.end(JSON.stringify({
             ...result,
             engine: 'postgresql',
+            sizeBytes: archiveBuf.length,
             counts: { orders: ordersCount, journalVouchers: vouchersCount },
           }));
         } catch (err) {
@@ -2207,9 +2542,8 @@ const server = http.createServer((req, res) => {
                     );
                   }
                 }
-                const cleanJson = JSON.stringify(parsedBackup, null, 2);
+                const cleanJson = JSON.stringify(parsedBackup);
                 fs.writeFileSync(DB_FILE, cleanJson, 'utf8');
-                fs.writeFileSync(path.join(DATA_DIR, 'latest_db_backup.json'), cleanJson, 'utf8');
                 currentRev += 1000;
               } catch (e) {
                 fs.writeFileSync(DB_FILE, payload.backupJson, 'utf8');
@@ -2314,6 +2648,87 @@ const server = http.createServer((req, res) => {
       const dataObj = readDbObjectSafeCjs() || {};
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache, no-store' });
       res.end(JSON.stringify({ ok: true, engine: 'postgresql', rev: currentRev, data: dataObj, serverTimeMs: Date.now() }));
+      return;
+    }
+
+    if (req.method === 'GET' && parsedUrl.pathname === '/api/db/export-archive') {
+      const dataObj = readDbObjectSafeCjs() || {};
+      const archiveBuf = encodeArkaBackupArchiveCjs(dataObj, currentRev, typeof lastRawResetRev === 'number' ? lastRawResetRev : 0);
+      const counts = getBackupCountsCjs(dataObj);
+      triggerServerSideAutoBackup('manual_export');
+
+      if (parsedUrl.searchParams.get('download') === '1') {
+        const stamp = new Date().toISOString().split('T')[0];
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Disposition': `attachment; filename="arka_backup_${stamp}.arkabak"`,
+          'Cache-Control': 'no-cache, no-store',
+        });
+        res.end(archiveBuf);
+        return;
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache, no-store' });
+      res.end(JSON.stringify({
+        ok: true,
+        engine: 'postgresql',
+        format: 'arkabak2',
+        rev: currentRev,
+        counts,
+        sizeBytes: archiveBuf.length,
+        archiveBase64: archiveBuf.toString('base64'),
+        serverTimeMs: Date.now(),
+      }));
+      return;
+    }
+
+    if (req.method === 'POST' && parsedUrl.pathname === '/api/db/restore-archive') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk.toString(); });
+      req.on('end', () => {
+        try {
+          const payload = JSON.parse(body || '{}');
+          const archiveBase64 = String(payload.archiveBase64 || '');
+          if (!archiveBase64.trim()) {
+            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: 'فایل پشتیبان فشرده ارسال نشده است.' }));
+            return;
+          }
+          const rawBuf = Buffer.from(archiveBase64, 'base64');
+          let parsedObj;
+          if (isArkaBackupArchiveBufferCjs(rawBuf)) {
+            parsedObj = decodeArkaBackupArchiveCjs(rawBuf).data;
+          } else {
+            const txt = rawBuf.toString('utf8').trim();
+            const parsed = JSON.parse(txt);
+            parsedObj = parsed && parsed.data && typeof parsed.data === 'object' ? parsed.data : parsed;
+          }
+          if (!parsedObj || typeof parsedObj !== 'object') {
+            throw new Error('ساختار فایل پشتیبان نامعتبر است.');
+          }
+          triggerServerSideAutoBackup('pre_restore');
+          const nowTs = Date.now();
+          const cleanData = { ...parsedObj, deletedRecordsV3: parsedObj.deletedRecordsV3 || {} };
+          delete cleanData.deletedRecords;
+          for (const t of ALL_SYNC_TABLES) {
+            if (Array.isArray(cleanData[t])) {
+              cleanData[t] = cleanData[t].map((r) => (r && typeof r === 'object' ? { ...r, _updatedAtMs: nowTs } : r));
+            }
+          }
+          const tmpFile = DB_FILE + '.tmp';
+          fs.writeFileSync(tmpFile, JSON.stringify(cleanData), 'utf8');
+          fs.renameSync(tmpFile, DB_FILE);
+          currentRev += 1000;
+          lastRawResetRev = currentRev;
+          writePostgresSnapshotToLocalPg(cleanData, currentRev);
+          scheduleAsyncSqlSnapshotCjs(cleanData, currentRev);
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: true, rev: currentRev, counts: getBackupCountsCjs(cleanData), serverTimeMs: Date.now() }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: (err && err.message) || 'خطا در بازیابی بکاپ فشرده.' }));
+        }
+      });
       return;
     }
 

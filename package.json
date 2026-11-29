@@ -64,8 +64,6 @@
     "electron": "^43.3.0",
     "electron-builder": "^26.15.3",
     "esbuild": "^0.25.0",
-    "firebase": "^13.4.0",
-    "firebase-admin": "^14.5.1",
     "javascript-obfuscator": "^5.5.0",
     "tsx": "^4.21.0",
     "typescript": "~5.8.2"

@@ -1650,28 +1650,41 @@ send_backup_to_bots() {
         source "$FALLBACK_ENV_FILE" 2>/dev/null || true
     fi
 
-    local CAPTION="Arka PostgreSQL Backup | Store: ${RESTAURANT_NAME} | Trigger: ${TRIGGER_REASON} | Date: $(date '+%Y-%m-%d %H:%M:%S')"
+    local CAPTION="Arka Ultra-Compressed Backup | Store: ${RESTAURANT_NAME} | Trigger: ${TRIGGER_REASON} | Date: $(date '+%Y-%m-%d %H:%M:%S')"
+    local COMPACT_BAK_FILE="$INSTALL_DIR/data/latest_pg_backup.arkabak"
+    local DB_SQL_GZ_FILE="$INSTALL_DIR/data/latest_pg_backup.sql.gz"
     local DB_SQL_FILE="$INSTALL_DIR/data/latest_pg_backup.sql"
-    if [ ! -f "$DB_SQL_FILE" ] && [ -n "${DATABASE_URL:-}" ] && command -v pg_dump >/dev/null 2>&1; then
-        pg_dump "$DATABASE_URL" > "$DB_SQL_FILE" 2>/dev/null || rm -f "$DB_SQL_FILE"
+    local PRIMARY_DB_FILE=""
+
+    if [ -s "$COMPACT_BAK_FILE" ]; then
+        PRIMARY_DB_FILE="$COMPACT_BAK_FILE"
+    elif [ -s "$DB_SQL_GZ_FILE" ]; then
+        PRIMARY_DB_FILE="$DB_SQL_GZ_FILE"
+    elif [ -s "$DB_SQL_FILE" ]; then
+        gzip -9 -c "$DB_SQL_FILE" > "$DB_SQL_GZ_FILE" 2>/dev/null && PRIMARY_DB_FILE="$DB_SQL_GZ_FILE" || PRIMARY_DB_FILE="$DB_SQL_FILE"
+    elif [ -n "${DATABASE_URL:-}" ] && command -v pg_dump >/dev/null 2>&1; then
+        (pg_dump "$DATABASE_URL" | gzip -9 > "$DB_SQL_GZ_FILE") 2>/dev/null || rm -f "$DB_SQL_GZ_FILE"
+        if [ -s "$DB_SQL_GZ_FILE" ]; then
+            PRIMARY_DB_FILE="$DB_SQL_GZ_FILE"
+        fi
     fi
+
     local SENT_ANY=0
 
     if [ -n "$BALE_BOT_TOKEN" ] && [ -n "$BALE_CHAT_ID" ]; then
-        echo "[i] Sending PostgreSQL SQL backup to Bale Bot (Chat ID: $BALE_CHAT_ID)..."
-        if [ -f "$DB_SQL_FILE" ]; then
+        echo "[i] Sending ultra-compressed backup to Bale Bot (Chat ID: $BALE_CHAT_ID)..."
+        if [ -n "$PRIMARY_DB_FILE" ] && [ -f "$PRIMARY_DB_FILE" ]; then
             if curl -s -f -X POST "https://tapi.bale.ai/bot${BALE_BOT_TOKEN}/sendDocument" \
                 -F "chat_id=${BALE_CHAT_ID}" \
-                -F "caption=${CAPTION} (PostgreSQL .sql)" \
-                -F "document=@${DB_SQL_FILE}" >/dev/null 2>&1; then
-                echo "[v] SQL backup successfully delivered to Bale Bot!"
+                -F "caption=${CAPTION}" \
+                -F "document=@${PRIMARY_DB_FILE}" >/dev/null 2>&1; then
+                echo "[v] Ultra-compressed DB backup successfully delivered to Bale Bot!"
                 SENT_ANY=1
             fi
-        fi
-        if [ -f "$ARCHIVE_FILE" ]; then
+        elif [ -f "$ARCHIVE_FILE" ]; then
             if curl -s -f -X POST "https://tapi.bale.ai/bot${BALE_BOT_TOKEN}/sendDocument" \
                 -F "chat_id=${BALE_CHAT_ID}" \
-                -F "caption=${CAPTION} (Full Archive)" \
+                -F "caption=${CAPTION} (Archive)" \
                 -F "document=@${ARCHIVE_FILE}" >/dev/null 2>&1; then
                 SENT_ANY=1
             fi
@@ -1679,20 +1692,19 @@ send_backup_to_bots() {
     fi
 
     if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
-        echo "[i] Sending PostgreSQL SQL backup to Telegram Bot (Chat ID: $TELEGRAM_CHAT_ID)..."
-        if [ -f "$DB_SQL_FILE" ]; then
+        echo "[i] Sending ultra-compressed backup to Telegram Bot (Chat ID: $TELEGRAM_CHAT_ID)..."
+        if [ -n "$PRIMARY_DB_FILE" ] && [ -f "$PRIMARY_DB_FILE" ]; then
             if curl -s -f -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
                 -F "chat_id=${TELEGRAM_CHAT_ID}" \
-                -F "caption=${CAPTION} (PostgreSQL .sql)" \
-                -F "document=@${DB_SQL_FILE}" >/dev/null 2>&1; then
-                echo "[v] SQL backup successfully delivered to Telegram Bot!"
+                -F "caption=${CAPTION}" \
+                -F "document=@${PRIMARY_DB_FILE}" >/dev/null 2>&1; then
+                echo "[v] Ultra-compressed DB backup successfully delivered to Telegram Bot!"
                 SENT_ANY=1
             fi
-        fi
-        if [ -f "$ARCHIVE_FILE" ]; then
+        elif [ -f "$ARCHIVE_FILE" ]; then
             if curl -s -f -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
                 -F "chat_id=${TELEGRAM_CHAT_ID}" \
-                -F "caption=${CAPTION} (Full Archive)" \
+                -F "caption=${CAPTION} (Archive)" \
                 -F "document=@${ARCHIVE_FILE}" >/dev/null 2>&1; then
                 SENT_ANY=1
             fi
@@ -1979,23 +1991,30 @@ EOF
 
 backup_app() {
     local TRIGGER_REASON="${1:-Manual Backup}"
-    echo "[+] Creating PostgreSQL backup of application data and configuration ($TRIGGER_REASON)..."
+    echo "[+] Creating ultra-compressed backup of application data and configuration ($TRIGGER_REASON)..."
     BACKUP_DIR="/opt/arka-backup"
     mkdir -p "$BACKUP_DIR"
     TIMESTAMP=$(date +%Y%m%d_%H%M%S)
     local ARCHIVE_FILE="$BACKUP_DIR/arka_backup_$TIMESTAMP.tar.gz"
-    local SQL_BACKUP_FILE="$BACKUP_DIR/arka_pg_backup_$TIMESTAMP.sql"
+    local COMPACT_BAK_FILE="$BACKUP_DIR/arka_backup_$TIMESTAMP.arkabak"
+    local SQL_GZ_BACKUP_FILE="$BACKUP_DIR/arka_pg_backup_$TIMESTAMP.sql.gz"
 
     if [ -d "$INSTALL_DIR" ]; then
-        if [ -f "$INSTALL_DIR/data/latest_pg_backup.sql" ]; then
-            cp -f "$INSTALL_DIR/data/latest_pg_backup.sql" "$SQL_BACKUP_FILE" 2>/dev/null || true
+        if [ -s "$INSTALL_DIR/data/latest_pg_backup.arkabak" ]; then
+            cp -f "$INSTALL_DIR/data/latest_pg_backup.arkabak" "$COMPACT_BAK_FILE" 2>/dev/null || true
+        elif [ -s "$INSTALL_DIR/data/latest_pg_backup.sql.gz" ]; then
+            cp -f "$INSTALL_DIR/data/latest_pg_backup.sql.gz" "$SQL_GZ_BACKUP_FILE" 2>/dev/null || true
+        elif [ -s "$INSTALL_DIR/data/latest_pg_backup.sql" ]; then
+            gzip -9 -c "$INSTALL_DIR/data/latest_pg_backup.sql" > "$SQL_GZ_BACKUP_FILE" 2>/dev/null || rm -f "$SQL_GZ_BACKUP_FILE"
         elif [ -n "${DATABASE_URL:-}" ] && command -v pg_dump >/dev/null 2>&1; then
-            pg_dump "$DATABASE_URL" > "$SQL_BACKUP_FILE" 2>/dev/null || rm -f "$SQL_BACKUP_FILE"
+            (pg_dump "$DATABASE_URL" | gzip -9 > "$SQL_GZ_BACKUP_FILE") 2>/dev/null || rm -f "$SQL_GZ_BACKUP_FILE"
         fi
         tar --exclude="node_modules" --exclude=".git" -czf "$ARCHIVE_FILE" -C "$INSTALL_DIR" .
         echo "[v] Local backup created at: $ARCHIVE_FILE"
-        if [ -f "$SQL_BACKUP_FILE" ]; then
-            send_backup_to_bots "$SQL_BACKUP_FILE" "$TRIGGER_REASON"
+        if [ -s "$COMPACT_BAK_FILE" ]; then
+            send_backup_to_bots "$COMPACT_BAK_FILE" "$TRIGGER_REASON"
+        elif [ -s "$SQL_GZ_BACKUP_FILE" ]; then
+            send_backup_to_bots "$SQL_GZ_BACKUP_FILE" "$TRIGGER_REASON"
         else
             send_backup_to_bots "$ARCHIVE_FILE" "$TRIGGER_REASON"
         fi
@@ -2013,7 +2032,14 @@ update_app_post_pull() {
     # Ensure server port and public port configuration is preserved
     save_active_port "$ACTIVE_PORT"
 
-    # Safety Fallback: Restore latest SQL snapshot if missing
+    # Safety Fallback: Restore latest ultra-compressed or SQL snapshot if missing
+    if [ ! -s "$INSTALL_DIR/data/latest_pg_backup.arkabak" ]; then
+        LATEST_BAK=$(ls -t /opt/arka-backup/arka_backup_*.arkabak 2>/dev/null | head -n1)
+        if [ -n "$LATEST_BAK" ] && [ -s "$LATEST_BAK" ]; then
+            echo "[v] Restoring ultra-compressed snapshot from backup archive: $LATEST_BAK"
+            cp -f "$LATEST_BAK" "$INSTALL_DIR/data/latest_pg_backup.arkabak" 2>/dev/null || true
+        fi
+    fi
     if [ ! -s "$INSTALL_DIR/data/latest_pg_backup.sql" ]; then
         LATEST_SQL=$(ls -t /opt/arka-backup/arka_pg_backup_*.sql 2>/dev/null | head -n1)
         if [ -n "$LATEST_SQL" ] && [ -s "$LATEST_SQL" ]; then
