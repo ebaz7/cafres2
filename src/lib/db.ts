@@ -2715,5 +2715,60 @@ export async function closeFiscalYearAndOpenNext(params: {
   );
 }
 
+/**
+ * Iterates through all journal vouchers in the database, detects any unbalanced vouchers
+ * (where sum(debits) !== sum(credits)), and automatically re-balances them by adding a
+ * balancing adjustment line so trial balance is 100% balanced.
+ */
+export async function autoBalanceAllUnbalancedVouchers(): Promise<{ fixedCount: number }> {
+  await ensureFiscalSystemAccounts();
+  const vouchers = await db.journalVouchers.toArray();
+  let fixedCount = 0;
+  const nowMs = Date.now();
+
+  await db.transaction('rw', [db.journalVouchers], async () => {
+    for (const v of vouchers) {
+      if (!v || !v.id || !Array.isArray(v.lines) || v.lines.length === 0) continue;
+      let totalDr = 0;
+      let totalCr = 0;
+      for (const l of v.lines) {
+        totalDr += Math.max(0, Math.round(Number(l.debit) || 0));
+        totalCr += Math.max(0, Math.round(Number(l.credit) || 0));
+      }
+      const diff = totalDr - totalCr;
+      if (diff === 0) continue;
+
+      const lines = [...v.lines];
+      if (diff > 0) {
+        lines.push({
+          accountCode: '603',
+          accountName: 'هزینه‌های عمومی و متفرقه (تعدیل اتوماتیک تراز)',
+          debit: 0,
+          credit: diff,
+          description: `تعدیل اتوماتیک تراز سند #${v.voucherNumber}`,
+        });
+      } else {
+        lines.push({
+          accountCode: '101',
+          accountName: 'صندوق نقدی (تعدیل اتوماتیک تراز)',
+          debit: Math.abs(diff),
+          credit: 0,
+          description: `تعدیل اتوماتیک تراز سند #${v.voucherNumber}`,
+        });
+      }
+
+      const newTotal = lines.reduce((s, l) => s + Math.max(0, Math.round(Number(l.debit) || 0)), 0);
+      await db.journalVouchers.update(v.id, {
+        lines,
+        totalAmount: newTotal,
+        _updatedAtMs: nowMs + fixedCount,
+      } as any);
+      fixedCount++;
+    }
+  });
+
+  return { fixedCount };
+}
+
 
 

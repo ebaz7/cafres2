@@ -5,6 +5,7 @@ import {
   Cheque,
   JournalVoucher,
   Person,
+  autoBalanceAllUnbalancedVouchers,
   closeFiscalYearAndOpenNext,
   ensureDefaultFiscalYear,
   ensureFiscalSystemAccounts,
@@ -84,9 +85,31 @@ export default function FiscalYearTab({
   const [showPreviewEntries, setShowPreviewEntries] = useState<boolean>(false);
   const [showConfirmModal, setShowConfirmModal] = useState<boolean>(false);
   const [isClosing, setIsClosing] = useState<boolean>(false);
+  const [isFixingUnbalanced, setIsFixingUnbalanced] = useState<boolean>(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
     null
   );
+
+  const handleAutoBalance = async () => {
+    setIsFixingUnbalanced(true);
+    setFeedback(null);
+    try {
+      const res = await autoBalanceAllUnbalancedVouchers();
+      await pushToCentralServer(false);
+      setFeedback({
+        type: 'success',
+        text: `${res.fixedCount} سند ناتراز با موفقیت اصلاح و تراز گردیدند.`,
+      });
+      setTimeout(() => window.location.reload(), 1500);
+    } catch (err: any) {
+      setFeedback({
+        type: 'error',
+        text: err?.message || 'خطا در اصلاح خودکار اسناد ناتراز.',
+      });
+    } finally {
+      setIsFixingUnbalanced(false);
+    }
+  };
 
   // Sync cutoffDate & next-year suggestions whenever targetOpenYear or fiscalYears change
   useEffect(() => {
@@ -585,12 +608,23 @@ export default function FiscalYearTab({
 
             {/* Warnings & Blockers */}
             {previewResult.audit.unbalancedVouchers.length > 0 && (
-              <div className="p-4 rounded-xl bg-rose-50 border-2 border-rose-300 text-rose-900 text-xs space-y-1.5">
-                <div className="font-extrabold flex items-center gap-1.5">
-                  <ShieldAlert size={16} />
-                  <span>
-                    امکان بستن سال مالی وجود ندارد: {previewResult.audit.unbalancedVouchers.length} سند ناتراز یافت شد
-                  </span>
+              <div className="p-4 rounded-xl bg-rose-50 border-2 border-rose-300 text-rose-900 text-xs space-y-2.5">
+                <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
+                  <div className="font-extrabold flex items-center gap-1.5">
+                    <ShieldAlert size={16} />
+                    <span>
+                      امکان بستن سال مالی وجود ندارد: {previewResult.audit.unbalancedVouchers.length} سند ناتراز یافت شد
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isFixingUnbalanced}
+                    onClick={handleAutoBalance}
+                    className="min-h-[36px] px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 text-white rounded-xl font-black text-xs inline-flex items-center gap-1.5 shadow-xs cursor-pointer transition"
+                  >
+                    <Sparkles size={14} />
+                    <span>{isFixingUnbalanced ? 'در حال اصلاح و تراز...' : '🔧 اصلاح خودکار و تراز کردن تمام اسناد ناتراز'}</span>
+                  </button>
                 </div>
                 <ul className="list-disc pr-5 space-y-0.5 text-[11px]">
                   {previewResult.audit.unbalancedVouchers.slice(0, 5).map((u) => (

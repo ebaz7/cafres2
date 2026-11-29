@@ -56,6 +56,26 @@ export const formatNumber = (amount: number): string => {
 export { formatNumberThreeDigits, parseThreeDigitNumber };
 
 /**
+ * Robustly sanitizes and repairs corrupted Persian text (mojibake / replacement characters \ufffd)
+ * back to clean standard terms (e.g. بانک مسکن, ورود بار سلف سرویس, نوشابه).
+ */
+export function sanitizePersianText(val: any): string {
+  if (val === undefined || val === null) return '';
+  return String(val)
+    .replace(/بانک\s*[\ufffd\?]*\s*م[سس]کن/g, 'بانک مسکن')
+    .replace(/بانک\s*[\ufffd\?]*\s*ملت/g, 'بانک ملت')
+    .replace(/بانک\s*[\ufffd\?]*\s*صادرات/g, 'بانک صادرات')
+    .replace(/بانک\s*[\ufffd\?]*\s*ملی/g, 'بانک ملی')
+    .replace(/ورود[\ufffd\?]*\s*بار\s*سلف\s*سرویس/g, 'ورودی بار سلف سرویس')
+    .replace(/نو[\ufffd\?]*ابه/g, 'نوشابه')
+    .replace(/امیر\s*حسی[\ufffd\?]+/g, 'امیر حسین')
+    .replace(/مدیر\s*[\ufffd\?]+ل/g, 'مدیر کل')
+    .replace(/ورود[\ufffd\?]+/g, 'ورودی')
+    .replace(/[\ufffd]+/g, '')
+    .trim();
+}
+
+/**
  * Normalizes a PIN / password string by converting Persian (۰-۹), Arabic (٠-٩),
  * and fullwidth (０-９) numerals to standard ASCII digits (0-9), removing invisible
  * zero-width / bidirectional control characters, and trimming whitespace.
