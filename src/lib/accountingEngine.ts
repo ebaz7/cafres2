@@ -20,6 +20,8 @@ export interface JournalLine {
   accountName: string;
   personId?: number;
   personName?: string;
+  bankId?: number;
+  bankName?: string;
   debit: number;
   credit: number;
   description?: string;
@@ -1511,6 +1513,16 @@ export function validateDoubleEntryLines(lines: JournalLine[]): {
   };
 }
 
+export const FISCAL_EXCLUDED_PNL_VOUCHER_TYPES = new Set([
+  'opening',
+  'closing_temp',
+  'closing_final',
+]);
+
+export function filterOperationalVouchersForPnL<T extends { type?: string }>(vouchers: T[]): T[] {
+  return vouchers.filter((v) => v && !FISCAL_EXCLUDED_PNL_VOUCHER_TYPES.has(String(v.type || '')));
+}
+
 /**
  * Computes Standard Profit and Loss (سود و زیان استاندارد حسابداری) from journal entries.
  */
@@ -1713,8 +1725,11 @@ export const DEFAULT_CHART_OF_ACCOUNTS: AccountNode[] = [
   { code: '201', name: 'حساب‌های پرداختنی (تأمین‌کنندگان و پرسنل)', type: 'liability', isSystem: true, description: 'بدهی به فروشندگان مواد و حقوق پرسنل' },
   { code: '202', name: 'اسناد پرداختنی (چک‌های صادره)', type: 'liability', isSystem: true, description: 'چک‌های پرداختی پاس نشده به اشخاص' },
   { code: '203', name: 'مالیات بر ارزش افزوده پرداختنی', type: 'liability', isSystem: true, description: 'مالیات دریافتی در فاکتورهای فروش' },
-  // 300 - سرمایه
+  // 300 - سرمایه و حقوق صاحبان سهام
   { code: '301', name: 'سرمایه اولیه و جاری شرکا', type: 'equity', isSystem: true, description: 'آورده نقدی و غیرنقدی صاحب رستوران' },
+  { code: '302', name: 'سود و زیان انباشته', type: 'equity', isSystem: true, description: 'سود یا زیان انباشته منتقل شده از بستن سال‌های مالی' },
+  { code: '303', name: 'خلاصه سود و زیان (بستن موقت)', type: 'equity', isSystem: true, description: 'حساب واسط بستن حساب‌های درآمد، بهای تمام شده و هزینه‌ها در پایان سال مالی' },
+  { code: '399', name: 'تراز افتتاحیه و اختتامیه', type: 'equity', isSystem: true, description: 'حساب کنترل بستن حساب‌های دائمی و انتقال تراز به سال مالی بعد' },
   // 400 - درآمدها
   { code: '401', name: 'درآمد فروش غذا و منو', type: 'revenue', isSystem: true, description: 'فروش غذاهای اصلی، پیش‌غذا و نوشیدنی' },
   { code: '402', name: 'درآمد فیش سلف سرویس و نوشابه', type: 'revenue', isSystem: true, description: 'فروش فیش‌های ورودی سلف سرویس' },

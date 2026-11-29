@@ -277,12 +277,13 @@ function generatePostgresSqlDumpCjs(dataObj, revNum) {
     ['persons', 'persons', true, [['id','id','int'],['name','name','text'],['role','role','text'],['phone','phone','text'],['code','code','text'],['address','address','text'],['description','description','text'],['initial_balance','initialBalance','int'],['monthly_salary','monthlySalary','int'],['employment_start_date','employmentStartDate','timestamp'],['accrue_current_month_immediately','accrueCurrentMonthImmediately','bool'],['created_at','createdAt','timestamp'],['updated_at','updatedAt','timestamp'],['updated_at_ms','_updatedAtMs','int']]],
     ['raw_materials', 'rawMaterials', true, [['id','id','int'],['name','name','text'],['unit','unit','text'],['units_per_package','unitsPerPackage','float'],['current_qty','currentQty','float'],['min_qty','minQty','float'],['avg_cost','avgCost','int'],['last_purchase_price','lastPurchasePrice','int'],['updated_at','updatedAt','timestamp'],['updated_at_ms','_updatedAtMs','int']]],
     ['production_recipes', 'productionRecipes', true, [['id','id','int'],['menu_item_id','menuItemId','int'],['menu_item_name','menuItemName','text'],['ingredients','ingredients','jsonb'],['labor_cost','laborCost','int'],['overhead_cost','overheadCost','int'],['packaging_cost','packagingCost','int'],['notes','notes','text'],['updated_at','updatedAt','timestamp'],['updated_at_ms','_updatedAtMs','int']]],
-    ['orders', 'orders', true, [['id','id','int'],['invoice_number','invoiceNumber','int'],['created_at','createdAt','timestamp'],['customer_phone','customerPhone','text'],['customer_name','customerName','text'],['customer_subscription_code','customerSubscriptionCode','text'],['customer_address','customerAddress','text'],['items','items','jsonb'],['subtotal','subtotal','int'],['discount_type','discountType','text'],['discount_value','discountValue','int'],['tax_enabled','taxEnabled','bool'],['tax_percentage','taxPercentage','float'],['tax_amount','taxAmount','int'],['total','total','int'],['status','status','text'],['invoice_mode','invoiceMode','text'],['self_service_guests','selfServiceGuests','int'],['self_service_half_price_guests','selfServiceHalfPriceGuests','int'],['self_service_unit_price','selfServiceUnitPrice','int'],['self_service_half_price_unit_price','selfServiceHalfPriceUnitPrice','int'],['self_service_drink_note','selfServiceDrinkNote','text'],['payment_method','paymentMethod','text'],['bank_id','bankId','int'],['bank_name','bankName','text'],['cash_amount','cashAmount','int'],['card_amount','cardAmount','int'],['person_id','personId','int'],['cogs_amount','cogsAmount','int'],['updated_at','updatedAt','timestamp'],['updated_at_ms','_updatedAtMs','int']]],
-    ['journal_vouchers', 'journalVouchers', true, [['id','id','int'],['voucher_number','voucherNumber','int'],['date','date','timestamp'],['description','description','text'],['type','type','text'],['reference_id','referenceId','int'],['salary_period_key','salaryPeriodKey','text'],['bank_id','bankId','int'],['bank_name','bankName','text'],['lines','lines','jsonb'],['total_amount','totalAmount','int'],['updated_at','updatedAt','timestamp'],['updated_at_ms','_updatedAtMs','int']]],
-    ['cheques', 'cheques', true, [['id','id','int'],['cheque_number','chequeNumber','text'],['type','type','text'],['amount','amount','int'],['issue_date','issueDate','timestamp'],['due_date','dueDate','timestamp'],['bank_id','bankId','int'],['bank_name','bankName','text'],['person_id','personId','int'],['person_name','personName','text'],['description','description','text'],['status','status','text'],['cleared_at','clearedAt','timestamp'],['updated_at','updatedAt','timestamp'],['updated_at_ms','_updatedAtMs','int']]],
-    ['inventory_transactions', 'inventoryTransactions', true, [['id','id','int'],['material_id','materialId','int'],['material_name','materialName','text'],['unit','unit','text'],['date','date','timestamp'],['type','type','text'],['quantity','quantity','float'],['unit_price','unitPrice','int'],['total_price','totalPrice','int'],['balance_qty_after','balanceQtyAfter','float'],['balance_value_after','balanceValueAfter','int'],['person_id','personId','int'],['person_name','personName','text'],['payment_method','paymentMethod','text'],['bank_name','bankName','text'],['description','description','text'],['updated_at','updatedAt','timestamp'],['updated_at_ms','_updatedAtMs','int']]],
-    ['kitchen_productions', 'kitchenProductions', true, [['id','id','int'],['batch_number','batchNumber','int'],['created_at','createdAt','timestamp'],['shift_label','shiftLabel','text'],['chef_name','chefName','text'],['items','items','jsonb'],['material_consumptions','materialConsumptions','jsonb'],['total_portions','totalPortions','int'],['total_materials_cost','totalMaterialsCost','int'],['total_labor_and_overhead_cost','totalLaborAndOverheadCost','int'],['total_batch_cost','totalBatchCost','int'],['notes','notes','text'],['updated_at','updatedAt','timestamp'],['updated_at_ms','_updatedAtMs','int']]],
-    ['cash_closures', 'cashClosures', true, [['id','id','int'],['closed_at','closedAt','timestamp'],['date_label','dateLabel','text'],['cashier_name','cashierName','text'],['total_sales','totalSales','int'],['order_count','orderCount','int'],['self_service_count','selfServiceCount','int'],['expected_cash','expectedCash','int'],['actual_cash','actualCash','int'],['cash_discrepancy','cashDiscrepancy','int'],['total_card','totalCard','int'],['total_credit','totalCredit','int'],['bank_breakdown','bankBreakdown','jsonb'],['notes','notes','text'],['updated_at','updatedAt','timestamp'],['updated_at_ms','_updatedAtMs','int']]],
+    ['orders', 'orders', true, [['id','id','int'],['invoice_number','invoiceNumber','int'],['created_at','createdAt','timestamp'],['customer_phone','customerPhone','text'],['customer_name','customerName','text'],['customer_subscription_code','customerSubscriptionCode','text'],['customer_address','customerAddress','text'],['items','items','jsonb'],['subtotal','subtotal','int'],['discount_type','discountType','text'],['discount_value','discountValue','int'],['tax_enabled','taxEnabled','bool'],['tax_percentage','taxPercentage','float'],['tax_amount','taxAmount','int'],['total','total','int'],['status','status','text'],['invoice_mode','invoiceMode','text'],['self_service_guests','selfServiceGuests','int'],['self_service_half_price_guests','selfServiceHalfPriceGuests','int'],['self_service_unit_price','selfServiceUnitPrice','int'],['self_service_half_price_unit_price','selfServiceHalfPriceUnitPrice','int'],['self_service_drink_note','selfServiceDrinkNote','text'],['payment_method','paymentMethod','text'],['bank_id','bankId','int'],['bank_name','bankName','text'],['cash_amount','cashAmount','int'],['card_amount','cardAmount','int'],['person_id','personId','int'],['cogs_amount','cogsAmount','int'],['fiscal_year_id','fiscalYearId','int'],['updated_at','updatedAt','timestamp'],['updated_at_ms','_updatedAtMs','int']]],
+    ['fiscal_years', 'fiscalYears', true, [['id','id','int'],['code','code','text'],['title','title','text'],['start_date','startDate','timestamp'],['end_date','endDate','timestamp'],['status','status','text'],['is_closed','isClosed','bool'],['closed_at','closedAt','timestamp'],['closing_cutoff_date','closingCutoffDate','timestamp'],['closed_by_name','closedByName','text'],['closing_temp_voucher_id','closingTempVoucherId','int'],['closing_temp_voucher_number','closingTempVoucherNumber','int'],['closing_final_voucher_id','closingFinalVoucherId','int'],['closing_final_voucher_number','closingFinalVoucherNumber','int'],['opening_voucher_id','openingVoucherId','int'],['opening_voucher_number','openingVoucherNumber','int'],['next_fiscal_year_id','nextFiscalYearId','int'],['previous_fiscal_year_id','previousFiscalYearId','int'],['closing_summary','closingSummary','jsonb'],['notes','notes','text'],['created_at','createdAt','timestamp'],['updated_at','updatedAt','timestamp'],['updated_at_ms','_updatedAtMs','int']]],
+    ['journal_vouchers', 'journalVouchers', true, [['id','id','int'],['voucher_number','voucherNumber','int'],['date','date','timestamp'],['description','description','text'],['type','type','text'],['reference_id','referenceId','int'],['salary_period_key','salaryPeriodKey','text'],['bank_id','bankId','int'],['bank_name','bankName','text'],['lines','lines','jsonb'],['total_amount','totalAmount','int'],['fiscal_year_id','fiscalYearId','int'],['updated_at','updatedAt','timestamp'],['updated_at_ms','_updatedAtMs','int']]],
+    ['cheques', 'cheques', true, [['id','id','int'],['cheque_number','chequeNumber','text'],['type','type','text'],['amount','amount','int'],['issue_date','issueDate','timestamp'],['due_date','dueDate','timestamp'],['bank_id','bankId','int'],['bank_name','bankName','text'],['person_id','personId','int'],['person_name','personName','text'],['description','description','text'],['status','status','text'],['cleared_at','clearedAt','timestamp'],['fiscal_year_id','fiscalYearId','int'],['updated_at','updatedAt','timestamp'],['updated_at_ms','_updatedAtMs','int']]],
+    ['inventory_transactions', 'inventoryTransactions', true, [['id','id','int'],['material_id','materialId','int'],['material_name','materialName','text'],['unit','unit','text'],['date','date','timestamp'],['type','type','text'],['quantity','quantity','float'],['unit_price','unitPrice','int'],['total_price','totalPrice','int'],['balance_qty_after','balanceQtyAfter','float'],['balance_value_after','balanceValueAfter','int'],['person_id','personId','int'],['person_name','personName','text'],['payment_method','paymentMethod','text'],['bank_name','bankName','text'],['description','description','text'],['fiscal_year_id','fiscalYearId','int'],['updated_at','updatedAt','timestamp'],['updated_at_ms','_updatedAtMs','int']]],
+    ['kitchen_productions', 'kitchenProductions', true, [['id','id','int'],['batch_number','batchNumber','int'],['created_at','createdAt','timestamp'],['shift_label','shiftLabel','text'],['chef_name','chefName','text'],['items','items','jsonb'],['material_consumptions','materialConsumptions','jsonb'],['total_portions','totalPortions','int'],['total_materials_cost','totalMaterialsCost','int'],['total_labor_and_overhead_cost','totalLaborAndOverheadCost','int'],['total_batch_cost','totalBatchCost','int'],['notes','notes','text'],['fiscal_year_id','fiscalYearId','int'],['updated_at','updatedAt','timestamp'],['updated_at_ms','_updatedAtMs','int']]],
+    ['cash_closures', 'cashClosures', true, [['id','id','int'],['closed_at','closedAt','timestamp'],['date_label','dateLabel','text'],['cashier_name','cashierName','text'],['total_sales','totalSales','int'],['order_count','orderCount','int'],['self_service_count','selfServiceCount','int'],['expected_cash','expectedCash','int'],['actual_cash','actualCash','int'],['cash_discrepancy','cashDiscrepancy','int'],['total_card','totalCard','int'],['total_credit','totalCredit','int'],['bank_breakdown','bankBreakdown','jsonb'],['notes','notes','text'],['fiscal_year_id','fiscalYearId','int'],['updated_at','updatedAt','timestamp'],['updated_at_ms','_updatedAtMs','int']]],
   ];
   const lines = [
     '-- ============================================================================',
@@ -293,7 +294,7 @@ function generatePostgresSqlDumpCjs(dataObj, revNum) {
     'BEGIN;',
     "SET client_encoding = 'UTF8';",
     'SET standard_conforming_strings = on;',
-    'TRUNCATE TABLE "settings", "app_users", "categories", "menu_items", "customers", "accounts", "bank_accounts", "persons", "raw_materials", "production_recipes", "orders", "journal_vouchers", "cheques", "inventory_transactions", "kitchen_productions", "cash_closures", "sync_tombstones" RESTART IDENTITY CASCADE;',
+    'TRUNCATE TABLE "settings", "app_users", "categories", "menu_items", "customers", "accounts", "bank_accounts", "persons", "raw_materials", "production_recipes", "fiscal_years", "orders", "journal_vouchers", "cheques", "inventory_transactions", "kitchen_productions", "cash_closures", "sync_tombstones" RESTART IDENTITY CASCADE;',
     '',
   ];
   for (const [sqlTable, dataKey, hasSerialId, cols] of specs) {
@@ -332,6 +333,9 @@ const ARCHIVE_ACCOUNT_NAME_BY_CODE = new Map([
   ['202', 'اسناد پرداختنی (چک‌های صادر شده)'],
   ['203', 'حقوق و دستمزد پرداختنی'],
   ['301', 'سرمایه اولیه و تعدیلات'],
+  ['302', 'سود و زیان انباشته'],
+  ['303', 'خلاصه سود و زیان (بستن موقت)'],
+  ['399', 'تراز افتتاحیه و اختتامیه'],
   ['401', 'فروش غذا و منوی رستوران'],
   ['402', 'فروش پکیج سلف سرویس'],
   ['501', 'بهای تمام شده کالای فروش رفته'],
@@ -340,8 +344,8 @@ const ARCHIVE_ACCOUNT_NAME_BY_CODE = new Map([
   ['603', 'هزینه‌های عمومی و متفرقه'],
 ]);
 const ARCHIVE_MAGIC_CJS = Buffer.from('ARKABAK2', 'ascii');
-const ARCHIVE_DELTA_INT_COLS = new Set(['id', 'invoiceNumber', 'voucherNumber', 'batchNumber', 'referenceId', '_updatedAtMs', 'personId', 'categoryId', 'materialId', 'menuItemId', 'bankId']);
-const ARCHIVE_DELTA_TS_COLS = new Set(['createdAt', 'updatedAt', 'date', 'closedAt', 'issueDate', 'dueDate', 'employmentStartDate']);
+const ARCHIVE_DELTA_INT_COLS = new Set(['id', 'invoiceNumber', 'voucherNumber', 'batchNumber', 'referenceId', '_updatedAtMs', 'personId', 'categoryId', 'materialId', 'menuItemId', 'bankId', 'fiscalYearId', 'closingTempVoucherId', 'closingTempVoucherNumber', 'closingFinalVoucherId', 'closingFinalVoucherNumber', 'openingVoucherId', 'openingVoucherNumber', 'nextFiscalYearId', 'previousFiscalYearId']);
+const ARCHIVE_DELTA_TS_COLS = new Set(['createdAt', 'updatedAt', 'date', 'closedAt', 'issueDate', 'dueDate', 'employmentStartDate', 'startDate', 'endDate', 'closingCutoffDate']);
 
 function expectedAutoSaleLineDescCjs(code, refNum, bankName) {
   if (code === '101') return `دریافت نقدی فاکتور #${refNum}`;
@@ -994,6 +998,7 @@ const ALL_SYNC_TABLES = [
   'productionRecipes',
   'kitchenProductions',
   'cashClosures',
+  'fiscalYears',
   'appUsers',
 ];
 
@@ -1551,7 +1556,85 @@ function repairExcessZeroInflationOnDataObject(data, nowTimestampMs) {
   return modified;
 }
 
-// Sanitize central_db.json on startup: purge legacy deletedRecords, strip the 3 unauthorized demo banks, and repair excess zero inflation
+function ensureFiscal1405AndSystemAccountsCjs(dbObj) {
+  if (!dbObj || typeof dbObj !== 'object') return false;
+  let changed = false;
+
+  if (Array.isArray(dbObj.fiscalYears) && dbObj.fiscalYears.length > 1) {
+    const byCode = new Map();
+    const deduped = [];
+    for (const fy of dbObj.fiscalYears) {
+      if (!fy || !fy.code) continue;
+      const code = String(fy.code).trim();
+      const prev = byCode.get(code);
+      if (!prev) {
+        byCode.set(code, fy);
+        deduped.push(fy);
+      } else {
+        const prevClosed = Boolean(prev.isClosed || prev.status === 'closed');
+        const curClosed = Boolean(fy.isClosed || fy.status === 'closed');
+        if (!prevClosed && curClosed) {
+          const idx = deduped.indexOf(prev);
+          if (idx !== -1) deduped[idx] = fy;
+          byCode.set(code, fy);
+        }
+        changed = true;
+      }
+    }
+    if (changed) dbObj.fiscalYears = deduped;
+  }
+
+  if (hasDbData(dbObj) && (!Array.isArray(dbObj.fiscalYears) || dbObj.fiscalYears.length === 0)) {
+    dbObj.fiscalYears = [
+      {
+        id: 1,
+        code: '1405',
+        title: 'سال مالی ۱۴۰۵',
+        startDate: '2026-03-20T20:30:00.000Z',
+        endDate: '2027-03-20T20:29:59.999Z',
+        status: 'open',
+        isClosed: false,
+        notes: 'سال مالی جاری سیستم (شناسایی خودکار پایگاه داده)',
+        createdAt: new Date(1).toISOString(),
+        updatedAt: new Date(1).toISOString(),
+        _isDefaultSeed: true,
+        _updatedAtMs: 1,
+      },
+    ];
+    changed = true;
+  }
+
+  if (hasDbData(dbObj)) {
+    if (!Array.isArray(dbObj.accounts)) dbObj.accounts = [];
+    const existingCodes = new Set(dbObj.accounts.map((a) => String((a && a.code) || '').trim()));
+    const criticalClosingAccounts = [
+      { code: '302', name: 'سود و زیان انباشته', type: 'equity', description: 'مانده سود و زیان سنواتی انتقال یافته از دوره‌های مالی گذشته' },
+      { code: '303', name: 'خلاصه سود و زیان (بستن موقت)', type: 'equity', description: 'حساب واسط جهت بستن حساب‌های موقت در پایان سال مالی' },
+      { code: '399', name: 'تراز افتتاحیه و اختتامیه', type: 'equity', description: 'حساب کنترلی جهت انتقال مانده ترازنامه بین سال‌های مالی' },
+    ];
+    let nextAccId = dbObj.accounts.reduce((m, a) => Math.max(m, Number(a && a.id) || 0), 0) + 1;
+    for (const acc of criticalClosingAccounts) {
+      if (!existingCodes.has(acc.code)) {
+        dbObj.accounts.push({
+          id: nextAccId++,
+          code: acc.code,
+          name: acc.name,
+          type: acc.type,
+          isSystem: true,
+          description: acc.description,
+          _isDefaultSeed: true,
+          _updatedAtMs: 1,
+        });
+        existingCodes.add(acc.code);
+        changed = true;
+      }
+    }
+  }
+
+  return changed;
+}
+
+// Sanitize central_db.json on startup: purge legacy deletedRecords, strip the 3 unauthorized demo banks, repair excess zero inflation, and ensure Fiscal Year 1405
 (function sanitizeCentralDbOnStartup() {
   if (!fs.existsSync(DB_FILE)) return;
   try {
@@ -1593,6 +1676,10 @@ function repairExcessZeroInflationOnDataObject(data, nowTimestampMs) {
     }
 
     if (repairExcessZeroInflationOnDataObject(currentDb, nowTs)) {
+      modified = true;
+    }
+
+    if (ensureFiscal1405AndSystemAccountsCjs(currentDb)) {
       modified = true;
     }
 
@@ -1708,7 +1795,7 @@ function getItemTimestampMs(item) {
   if (item._updatedAtMs && Number.isFinite(Number(item._updatedAtMs)) && Number(item._updatedAtMs) > 0) {
     return Number(item._updatedAtMs);
   }
-  const fields = ['updatedAt', 'createdAt', 'closedAt', 'date', 'issueDate', 'employmentStartDate'];
+  const fields = ['updatedAt', 'createdAt', 'closedAt', 'date', 'issueDate', 'employmentStartDate', 'startDate', 'endDate', 'closingCutoffDate'];
   for (const f of fields) {
     if (item[f]) {
       const t = new Date(item[f]).getTime();
@@ -1752,6 +1839,8 @@ function getCanonicalKey(tableName, item) {
     case 'appUsers':
       return String(item.username || effId || '').trim().toLowerCase();
     case 'accounts':
+      return String(item.code || effId || '');
+    case 'fiscalYears':
       return String(item.code || effId || '');
     default:
       return String(effId || item.code || item.name || '');
@@ -1828,14 +1917,36 @@ function mergeDatabaseObjects(existing, incoming, preferIncoming) {
   }
   result.deletedRecordsV3 = mergedDeleted;
 
+  const alreadyClosedFys = !preferIncoming && Array.isArray(existing.fiscalYears)
+    ? existing.fiscalYears.filter((fy) => fy && (fy.isClosed || fy.status === 'closed'))
+    : [];
+  const CLOSED_GUARD_TABLES = new Set(['orders', 'journalVouchers', 'inventoryTransactions', 'kitchenProductions', 'cashClosures']);
+  const isItemInClosedFyCjs = (item) => {
+    if (!item || alreadyClosedFys.length === 0) return false;
+    if (item.fiscalYearId !== undefined && item.fiscalYearId !== null) {
+      if (alreadyClosedFys.some((f) => Number(f.id) === Number(item.fiscalYearId))) return true;
+    }
+    const rawD = item.date || item.createdAt || item.closedAt;
+    if (!rawD) return false;
+    const ms = new Date(rawD).getTime();
+    if (!Number.isFinite(ms)) return false;
+    return alreadyClosedFys.some((f) => {
+      const sMs = new Date(f.startDate).getTime();
+      const eMs = new Date(f.closingCutoffDate || f.endDate).getTime();
+      return ms >= sMs && ms <= eMs;
+    });
+  };
+
   const mergeTableChronologically = (tableName, sortComparator) => {
     const map = new Map();
+    const guardClosed = CLOSED_GUARD_TABLES.has(tableName) && alreadyClosedFys.length > 0;
     if (Array.isArray(existing[tableName])) {
       for (const item of existing[tableName]) {
         if (!item) continue;
         const k = getCanonicalKey(tableName, item);
         if (!k) continue;
-        if (!isRecordDeletedInMap(tableName, item, k, mergedDeleted)) {
+        const lockedItem = guardClosed && isItemInClosedFyCjs(item);
+        if (tableName === 'fiscalYears' || lockedItem || !isRecordDeletedInMap(tableName, item, k, mergedDeleted)) {
           map.set(k, item._updatedAtMs ? item : { ...item, _updatedAtMs: getItemTimestampMs(item) || nowTs });
         }
       }
@@ -1845,15 +1956,30 @@ function mergeDatabaseObjects(existing, incoming, preferIncoming) {
         if (!item) continue;
         const k = getCanonicalKey(tableName, item);
         if (!k) continue;
-        if (isRecordDeletedInMap(tableName, item, k, mergedDeleted)) {
+        const prev = map.get(k);
+        if (tableName === 'fiscalYears' && !preferIncoming) {
+          const incIsSeed = Boolean(item._isDefaultSeed) || getItemTimestampMs(item) <= 1000;
+          if (map.size > 0 && incIsSeed) {
+            continue;
+          }
+        }
+        if (tableName === 'fiscalYears' && !preferIncoming && prev && (prev.isClosed || prev.status === 'closed')) {
+          continue;
+        }
+        if (guardClosed && ((prev && isItemInClosedFyCjs(prev)) || isItemInClosedFyCjs(item))) {
+          continue;
+        }
+        if (tableName !== 'fiscalYears' && isRecordDeletedInMap(tableName, item, k, mergedDeleted)) {
           map.delete(k);
           continue;
         }
-        const prev = map.get(k);
         if (prev) {
           const prevIsDefaultSeed = Boolean(prev._isDefaultSeed);
-          const incIsDefaultSeed = Boolean(item._isDefaultSeed);
+          const incIsDefaultSeed = Boolean(item._isDefaultSeed) || getItemTimestampMs(item) <= 1000;
           if (incIsDefaultSeed && !prevIsDefaultSeed && !preferIncoming) {
+            continue;
+          }
+          if (incIsDefaultSeed && prevIsDefaultSeed && !preferIncoming && (tableName === 'fiscalYears' || tableName === 'accounts')) {
             continue;
           }
           const prevTs = getItemTimestampMs(prev);
@@ -1885,6 +2011,7 @@ function mergeDatabaseObjects(existing, incoming, preferIncoming) {
     result[tableName] = arr;
   };
 
+  mergeTableChronologically('fiscalYears', (a, b) => new Date(a.startDate || 0).getTime() - new Date(b.startDate || 0).getTime());
   mergeTableChronologically('orders', (a, b) => (Number(a.invoiceNumber) || 0) - (Number(b.invoiceNumber) || 0));
   mergeTableChronologically('customers');
   mergeTableChronologically('journalVouchers', (a, b) => (Number(a.voucherNumber) || 0) - (Number(b.voucherNumber) || 0));
@@ -1936,6 +2063,7 @@ function mergeDatabaseObjects(existing, incoming, preferIncoming) {
   }
 
   repairExcessZeroInflationOnDataObject(result, nowTs);
+  ensureFiscal1405AndSystemAccountsCjs(result);
 
   result.version = incoming.version || existing.version || 8;
   result.exportedAt = new Date().toISOString();
@@ -2542,6 +2670,7 @@ const server = http.createServer((req, res) => {
                     );
                   }
                 }
+                ensureFiscal1405AndSystemAccountsCjs(parsedBackup);
                 const cleanJson = JSON.stringify(parsedBackup);
                 fs.writeFileSync(DB_FILE, cleanJson, 'utf8');
                 currentRev += 1000;
@@ -2715,6 +2844,7 @@ const server = http.createServer((req, res) => {
               cleanData[t] = cleanData[t].map((r) => (r && typeof r === 'object' ? { ...r, _updatedAtMs: nowTs } : r));
             }
           }
+          ensureFiscal1405AndSystemAccountsCjs(cleanData);
           const tmpFile = DB_FILE + '.tmp';
           fs.writeFileSync(tmpFile, JSON.stringify(cleanData), 'utf8');
           fs.renameSync(tmpFile, DB_FILE);

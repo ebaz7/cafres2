@@ -13,7 +13,10 @@ import {
 import {
   computeProfitAndLoss,
   classifyChequeDueStatus,
+  filterOperationalVouchersForPnL,
 } from '../../lib/accountingEngine';
+import { FiscalYearLockedError } from '../../lib/fiscalYearEngine';
+import { useFiscalYear } from '../../lib/useFiscalYear';
 import { formatCurrency } from '../../lib/utils';
 import InvoiceEditDeleteModal from '../Common/InvoiceEditDeleteModal';
 import { format } from 'date-fns-jalali';
@@ -30,6 +33,7 @@ import {
   Edit2,
   Trash2,
   Search,
+  Lock,
 } from 'lucide-react';
 
 interface Props {
@@ -49,9 +53,15 @@ export default function PnLAndOverviewTab({
   materials,
   onNavigateSubTab,
 }: Props) {
-  const orders = useLiveQuery(() => db.orders.orderBy('createdAt').reverse().toArray()) || [];
+  const { isViewingClosedYear, isDateInClosedYear, filterBySelectedYear } = useFiscalYear();
+  const allOrders = useLiveQuery(() => db.orders.orderBy('createdAt').reverse().toArray()) || [];
+  const orders = useMemo(
+    () => filterBySelectedYear(allOrders, (o) => o.createdAt, (o) => o.fiscalYearId),
+    [allOrders, filterBySelectedYear]
+  );
   const [selectedOrderForModal, setSelectedOrderForModal] = useState<Order | null>(null);
   const [invoiceSearch, setInvoiceSearch] = useState('');
+  const [lockNotice, setLockNotice] = useState('');
 
   const filteredOrders = useMemo(() => {
     const q = invoiceSearch.trim().toLowerCase();
@@ -64,7 +74,15 @@ export default function PnLAndOverviewTab({
     );
   }, [orders, invoiceSearch]);
 
-  const allLines = useMemo(() => vouchers.flatMap((v) => v.lines), [vouchers]);
+  const operationalVouchers = useMemo(
+    () => filterOperationalVouchersForPnL(vouchers),
+    [vouchers]
+  );
+
+  const allLines = useMemo(
+    () => operationalVouchers.flatMap((v) => v.lines),
+    [operationalVouchers]
+  );
 
   const pnl = useMemo(() => {
     return computeProfitAndLoss({
@@ -100,68 +118,87 @@ export default function PnLAndOverviewTab({
 
   const handleClearChequeQuick = async (cheque: Cheque) => {
     if (!cheque.id) return;
-    await db.cheques.update(cheque.id, {
-      status: 'cleared',
-      clearedAt: new Date(),
-    });
+    if (isViewingClosedYear || isDateInClosedYear(new Date())) {
+      setLockNotice('این سال مالی بسته شده است و امکان پاس کردن چک یا صدور سند در آن وجود ندارد.');
+      return;
+    }
+    setLockNotice('');
+    try {
+      await db.cheques.update(cheque.id, {
+        status: 'cleared',
+        clearedAt: new Date(),
+      });
 
-    if (cheque.type === 'issued') {
-      await recordJournalVoucher({
-        date: new Date(),
-        description: `پاس شدن چک پرداختی شماره ${cheque.chequeNumber} در وجه ${cheque.personName} از ${cheque.bankName}`,
-        type: 'auto_cheque',
-        bankId: cheque.bankId,
-        bankName: cheque.bankName,
-        lines: [
-          {
-            accountCode: '202',
-            accountName: 'اسناد پرداختنی (چک‌های صادره)',
-            personId: cheque.personId,
-            personName: cheque.personName,
-            debit: cheque.amount,
-            credit: 0,
-            description: `پاس شدن چک ${cheque.chequeNumber}`,
-          },
-          {
-            accountCode: '102',
-            accountName: 'موجودی بانک‌ها و کارتخوان‌ها',
-            debit: 0,
-            credit: cheque.amount,
-            description: `کسر مبلغ چک از ${cheque.bankName}`,
-          },
-        ],
-      });
-    } else {
-      await recordJournalVoucher({
-        date: new Date(),
-        description: `وصول چک دریافتی شماره ${cheque.chequeNumber} از ${cheque.personName} به ${cheque.bankName}`,
-        type: 'auto_cheque',
-        bankId: cheque.bankId,
-        bankName: cheque.bankName,
-        lines: [
-          {
-            accountCode: '102',
-            accountName: 'موجودی بانک‌ها و کارتخوان‌ها',
-            debit: cheque.amount,
-            credit: 0,
-            description: `واریز چک دریافتی به ${cheque.bankName}`,
-          },
-          {
-            accountCode: '104',
-            accountName: 'اسناد دریافتنی (چک‌های مشتریان)',
-            personId: cheque.personId,
-            personName: cheque.personName,
-            debit: 0,
-            credit: cheque.amount,
-            description: `وصول چک ${cheque.chequeNumber}`,
-          },
-        ],
-      });
+      if (cheque.type === 'issued') {
+        await recordJournalVoucher({
+          date: new Date(),
+          description: `پاس شدن چک پرداختی شماره ${cheque.chequeNumber} در وجه ${cheque.personName} از ${cheque.bankName}`,
+          type: 'auto_cheque',
+          bankId: cheque.bankId,
+          bankName: cheque.bankName,
+          lines: [
+            {
+              accountCode: '202',
+              accountName: 'اسناد پرداختنی (چک‌های صادره)',
+              personId: cheque.personId,
+              personName: cheque.personName,
+              debit: cheque.amount,
+              credit: 0,
+              description: `پاس شدن چک ${cheque.chequeNumber}`,
+            },
+            {
+              accountCode: '102',
+              accountName: 'موجودی بانک‌ها و کارتخوان‌ها',
+              debit: 0,
+              credit: cheque.amount,
+              description: `کسر مبلغ چک از ${cheque.bankName}`,
+            },
+          ],
+        });
+      } else {
+        await recordJournalVoucher({
+          date: new Date(),
+          description: `وصول چک دریافتی شماره ${cheque.chequeNumber} از ${cheque.personName} به ${cheque.bankName}`,
+          type: 'auto_cheque',
+          bankId: cheque.bankId,
+          bankName: cheque.bankName,
+          lines: [
+            {
+              accountCode: '102',
+              accountName: 'موجودی بانک‌ها و کارتخوان‌ها',
+              debit: cheque.amount,
+              credit: 0,
+              description: `واریز چک دریافتی به ${cheque.bankName}`,
+            },
+            {
+              accountCode: '104',
+              accountName: 'اسناد دریافتنی (چک‌های مشتریان)',
+              personId: cheque.personId,
+              personName: cheque.personName,
+              debit: 0,
+              credit: cheque.amount,
+              description: `وصول چک ${cheque.chequeNumber}`,
+            },
+          ],
+        });
+      }
+    } catch (err: any) {
+      if (err instanceof FiscalYearLockedError) {
+        setLockNotice(err.message);
+      } else {
+        setLockNotice(err?.message || 'خطا در پاس کردن چک');
+      }
     }
   };
 
   return (
     <div className="space-y-6">
+      {lockNotice && (
+        <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl text-xs font-bold flex items-center gap-2">
+          <Lock size={15} className="shrink-0" />
+          <span>{lockNotice}</span>
+        </div>
+      )}
       {/* Cheque Due-Date Alert Banner (هشدار روز سررسید چک‌ها) */}
       {urgentCheques.length > 0 && (
         <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 space-y-3">
@@ -220,11 +257,12 @@ export default function PnLAndOverviewTab({
 
                 <button
                   type="button"
+                  disabled={isViewingClosedYear}
                   onClick={() => handleClearChequeQuick(cheque)}
-                  className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shrink-0 flex items-center gap-1"
+                  className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white rounded-xl text-xs font-bold shrink-0 flex items-center gap-1"
                 >
-                  <CheckCircle2 size={14} />
-                  <span>پاس کردن چک</span>
+                  {isViewingClosedYear ? <Lock size={14} /> : <CheckCircle2 size={14} />}
+                  <span>{isViewingClosedYear ? 'قفل سال مالی' : 'پاس کردن چک'}</span>
                 </button>
               </div>
             ))}

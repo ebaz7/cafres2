@@ -10,6 +10,9 @@ export const ACCOUNT_NAME_BY_CODE = new Map<string, string>([
   ['202', 'اسناد پرداختنی (چک‌های صادر شده)'],
   ['203', 'حقوق و دستمزد پرداختنی'],
   ['301', 'سرمایه اولیه و تعدیلات'],
+  ['302', 'سود و زیان انباشته'],
+  ['303', 'خلاصه سود و زیان (بستن موقت)'],
+  ['399', 'تراز افتتاحیه و اختتامیه'],
   ['401', 'فروش غذا و منوی رستوران'],
   ['402', 'فروش پکیج سلف سرویس'],
   ['501', 'بهای تمام شده کالای فروش رفته'],
@@ -29,6 +32,7 @@ const ALL_TABLES = [
   'persons',
   'rawMaterials',
   'productionRecipes',
+  'fiscalYears',
   'orders',
   'journalVouchers',
   'cheques',
@@ -49,6 +53,15 @@ const DELTA_INT_COLS = new Set([
   'materialId',
   'menuItemId',
   'bankId',
+  'fiscalYearId',
+  'closingTempVoucherId',
+  'closingTempVoucherNumber',
+  'closingFinalVoucherId',
+  'closingFinalVoucherNumber',
+  'openingVoucherId',
+  'openingVoucherNumber',
+  'nextFiscalYearId',
+  'previousFiscalYearId',
 ]);
 
 const DELTA_TS_COLS = new Set([
@@ -59,6 +72,9 @@ const DELTA_TS_COLS = new Set([
   'issueDate',
   'dueDate',
   'employmentStartDate',
+  'startDate',
+  'endDate',
+  'closingCutoffDate',
 ]);
 
 const MAGIC_HEADER = Buffer.from('ARKABAK2', 'ascii');
@@ -510,6 +526,7 @@ export function decodeArkaBackupArchive(buf: Buffer): {
     productionRecipes: [],
     kitchenProductions: [],
     cashClosures: [],
+    fiscalYears: [],
     appUsers: [],
     deletedRecordsV3: parsed.deletedRecordsV3 && typeof parsed.deletedRecordsV3 === 'object' ? parsed.deletedRecordsV3 : {},
   };

@@ -25,6 +25,7 @@ const TABLES: &[&str] = &[
     "productionRecipes",
     "kitchenProductions",
     "cashClosures",
+    "fiscalYears",
     "appUsers",
 ];
 
@@ -123,6 +124,10 @@ fn get_record_key(table_name: &str, item: &Value) -> Option<String> {
             Some(format!("{}_{}_{}", m_id, dt, tp))
         }),
         "accounts" => obj
+            .get("code")
+            .and_then(value_to_key_str)
+            .or_else(|| obj.get("id").and_then(value_to_key_str)),
+        "fiscalYears" => obj
             .get("code")
             .and_then(value_to_key_str)
             .or_else(|| obj.get("id").and_then(value_to_key_str)),
@@ -328,7 +333,7 @@ fn merge_database_objects(existing_db: &Value, incoming_db: &Value) -> Value {
         for item in ex_arr {
             if let Some(k) = get_record_key(table_name, &item) {
                 let ts = get_record_timestamp(&item);
-                if is_deleted_in_map(table_name, del_table, &k, &item, ts) {
+                if table_name != "fiscalYears" && is_deleted_in_map(table_name, del_table, &k, &item, ts) {
                     continue;
                 }
                 if !by_key.contains_key(&k) {
@@ -341,13 +346,44 @@ fn merge_database_objects(existing_db: &Value, incoming_db: &Value) -> Value {
         for item in inc_arr {
             if let Some(k) = get_record_key(table_name, &item) {
                 let inc_ts = get_record_timestamp(&item);
-                if is_deleted_in_map(table_name, del_table, &k, &item, inc_ts) {
+                let inc_is_seed = item
+                    .as_object()
+                    .and_then(|o| o.get("_isDefaultSeed"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    || inc_ts <= 1000;
+
+                if table_name == "fiscalYears" && !by_key.is_empty() && inc_is_seed {
+                    continue;
+                }
+
+                if table_name != "fiscalYears" && is_deleted_in_map(table_name, del_table, &k, &item, inc_ts) {
                     by_key.remove(&k);
                     continue;
                 }
                 if let Some(ex_item) = by_key.get(&k) {
+                    if table_name == "fiscalYears" {
+                        let ex_closed = ex_item
+                            .as_object()
+                            .map(|o| {
+                                o.get("isClosed").and_then(|v| v.as_bool()).unwrap_or(false)
+                                    || o.get("status").and_then(|v| v.as_str()) == Some("closed")
+                            })
+                            .unwrap_or(false);
+                        if ex_closed {
+                            continue;
+                        }
+                    }
                     let ex_ts = get_record_timestamp(ex_item);
-                    if inc_ts >= ex_ts {
+                    let ex_is_seed = ex_item
+                        .as_object()
+                        .and_then(|o| o.get("_isDefaultSeed"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if inc_is_seed && (!ex_is_seed || table_name == "accounts" || table_name == "fiscalYears") {
+                        continue;
+                    }
+                    if (ex_is_seed && !inc_is_seed) || inc_ts >= ex_ts {
                         let mut merged_item = ex_item.as_object().cloned().unwrap_or_default();
                         if let Some(inc_item_obj) = item.as_object() {
                             for (ik, iv) in inc_item_obj {

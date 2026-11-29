@@ -7,10 +7,12 @@ import {
   db,
   recordJournalVoucher,
   recalculateMaterialKardex,
+  FiscalYearLockedError,
 } from '../../lib/db';
 import { calculateWeightedAveragePurchase } from '../../lib/accountingEngine';
 import { formatCurrency, getCurrencyLabel } from '../../lib/utils';
 import { pushToCentralServer } from '../../lib/networkSync';
+import { useFiscalYear } from '../../lib/useFiscalYear';
 import FormattedNumberInput from '../Common/FormattedNumberInput';
 import { format } from 'date-fns-jalali';
 import {
@@ -24,6 +26,8 @@ import {
   Trash2,
   X,
   Save,
+  Lock,
+  AlertCircle,
 } from 'lucide-react';
 
 interface Props {
@@ -39,9 +43,11 @@ export default function InventoryAndKardexTab({
   persons,
   banks,
 }: Props) {
+  const { selectedFiscalYear, isViewingClosedYear, isDateInClosedYear } = useFiscalYear();
   const [activeView, setActiveView] = useState<'materials' | 'purchase' | 'kardex'>('materials');
   const [selectedMaterialForKardex, setSelectedMaterialForKardex] = useState<number>(0);
   const [feedbackMsg, setFeedbackMsg] = useState<string>('');
+  const [lockErrorMsg, setLockErrorMsg] = useState<string>('');
 
   // New Raw Material Definition Form
   const [matName, setMatName] = useState('');
@@ -104,44 +110,60 @@ export default function InventoryAndKardexTab({
     setTimeout(() => setFeedbackMsg(''), 4000);
   };
 
+  const showLockToast = (msg: string) => {
+    setLockErrorMsg(msg);
+    setTimeout(() => setLockErrorMsg(''), 5000);
+  };
+
   const handleDefineMaterial = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!matName.trim()) return;
+    if (isViewingClosedYear || isDateInClosedYear(new Date())) {
+      showLockToast(
+        `سال مالی «${selectedFiscalYear?.title || ''}» بسته شده است و امکان تعریف کالا یا سند اول دوره وجود ندارد.`
+      );
+      return;
+    }
     const initQty = Math.max(0, Number(matInitQty) || 0);
     const minQty = Math.max(0, Number(matMinQty) || 0);
     const unitCost = Math.max(0, Number(matAvgCost) || 0);
 
-    const newId = (await db.rawMaterials.add({
-      name: matName.trim(),
-      unit: matUnit,
-      currentQty: initQty,
-      minQty,
-      avgCost: unitCost,
-      lastPurchasePrice: unitCost,
-      updatedAt: new Date(),
-    })) as number;
-
-    if (initQty > 0) {
-      await db.inventoryTransactions.add({
-        materialId: newId,
-        materialName: matName.trim(),
+    try {
+      const newId = (await db.rawMaterials.add({
+        name: matName.trim(),
         unit: matUnit,
-        date: new Date(),
-        type: 'in_initial',
-        quantity: initQty,
-        unitPrice: unitCost,
-        totalPrice: Math.round(initQty * unitCost),
-        balanceQtyAfter: initQty,
-        balanceValueAfter: Math.round(initQty * unitCost),
-        description: 'موجودی اول دوره هنگام تعریف کالا',
-      });
-    }
+        currentQty: initQty,
+        minQty,
+        avgCost: unitCost,
+        lastPurchasePrice: unitCost,
+        updatedAt: new Date(),
+      })) as number;
 
-    await pushToCentralServer(false);
-    setMatName('');
-    setMatInitQty('0');
-    setMatAvgCost('');
-    showToast('ماده اولیه جدید در انبار تعریف شد.');
+      if (initQty > 0) {
+        await db.inventoryTransactions.add({
+          materialId: newId,
+          materialName: matName.trim(),
+          unit: matUnit,
+          date: new Date(),
+          type: 'in_initial',
+          quantity: initQty,
+          unitPrice: unitCost,
+          totalPrice: Math.round(initQty * unitCost),
+          balanceQtyAfter: initQty,
+          balanceValueAfter: Math.round(initQty * unitCost),
+          description: 'موجودی اول دوره هنگام تعریف کالا',
+          fiscalYearId: selectedFiscalYear?.id,
+        });
+      }
+
+      await pushToCentralServer(false);
+      setMatName('');
+      setMatInitQty('0');
+      setMatAvgCost('');
+      showToast('ماده اولیه جدید در انبار تعریف شد.');
+    } catch (err: any) {
+      showLockToast(err?.message || 'خطا در تعریف ماده اولیه.');
+    }
   };
 
   const openEditMaterialModal = (mat: RawMaterial) => {
@@ -156,6 +178,10 @@ export default function InventoryAndKardexTab({
   const handleSaveMaterialEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingMaterial || !editingMaterial.id) return;
+    if (isViewingClosedYear) {
+      showLockToast('در نمای سال مالی بسته شده امکان ویرایش کالا و موجودی انبار وجود ندارد.');
+      return;
+    }
 
     const newName = editMatName.trim() || editingMaterial.name;
     const newQty = Math.max(0, Number(editMatCurrentQty) || 0);
@@ -202,6 +228,7 @@ export default function InventoryAndKardexTab({
         balanceQtyAfter: newQty,
         balanceValueAfter: Math.round(newQty * newCost),
         description: 'ثبت / اصلاح موجودی اول دوره انبار',
+        fiscalYearId: selectedFiscalYear?.id,
       });
     } else {
       // Update materialName and unit across all transactions of this material
@@ -222,6 +249,10 @@ export default function InventoryAndKardexTab({
 
   const handleDeleteMaterial = async (mat: RawMaterial) => {
     if (!mat.id) return;
+    if (isViewingClosedYear) {
+      showLockToast('در نمای سال مالی بسته شده امکان حذف کالا وجود ندارد.');
+      return;
+    }
     if (
       !window.confirm(
         `آیا از حذف کامل ماده اولیه «${mat.name}» و سوابق کاردکس آن از انبار اطمینان دارید؟`
@@ -231,6 +262,10 @@ export default function InventoryAndKardexTab({
     }
 
     const matTxs = await db.inventoryTransactions.where('materialId').equals(mat.id).toArray();
+    if (matTxs.some((tx) => isDateInClosedYear(tx.date, tx.fiscalYearId))) {
+      showLockToast('این کالا دارای گردش انبار در سال مالی بسته شده است و قابل حذف نیست.');
+      return;
+    }
     for (const tx of matTxs) {
       if (tx.id) await db.inventoryTransactions.delete(tx.id);
     }
@@ -253,6 +288,10 @@ export default function InventoryAndKardexTab({
   const handleSaveTxEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingTx || !editingTx.id) return;
+    if (isViewingClosedYear || isDateInClosedYear(editingTx.date, editingTx.fiscalYearId)) {
+      showLockToast('گردش انبار متعلق به سال مالی بسته شده قابل ویرایش نیست.');
+      return;
+    }
 
     const qty = Math.max(0.0001, Number(editTxQty) || 0);
     const unitPrice = Math.max(0, Number(editTxUnitPrice) || 0);
@@ -277,6 +316,10 @@ export default function InventoryAndKardexTab({
 
   const handleDeleteTx = async (tx: InventoryTransaction) => {
     if (!tx.id) return;
+    if (isViewingClosedYear || isDateInClosedYear(tx.date, tx.fiscalYearId)) {
+      showLockToast('گردش انبار متعلق به سال مالی بسته شده قابل حذف نیست.');
+      return;
+    }
     if (
       !window.confirm(
         `آیا از حذف این گردش انبار (${tx.materialName} - مقدار: ${tx.quantity} ${tx.unit}) اطمینان دارید؟ موجودی انبار به صورت خودکار اصلاح خواهد شد.`
@@ -312,6 +355,10 @@ export default function InventoryAndKardexTab({
 
   const handleRecordPurchase = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isViewingClosedYear || isDateInClosedYear(new Date())) {
+      showLockToast('در سال مالی بسته شده امکان ثبت فاکتور خرید جدید وجود ندارد.');
+      return;
+    }
     const targetMatId = buyMaterialId || materials[0]?.id;
     const mat = materials.find((m) => m.id === Number(targetMatId));
     const qty = Number(buyQty);
@@ -329,118 +376,131 @@ export default function InventoryAndKardexTab({
     const supplier = persons.find((p) => p.id === Number(buySupplierId));
     const selectedBank = banks.find((b) => b.id === Number(buyBankId)) || banks[0];
 
-    await db.rawMaterials.update(mat.id, {
-      currentQty: wAvg.newQuantity,
-      avgCost: wAvg.newAverageCost,
-      lastPurchasePrice: unitPrice,
-      updatedAt: new Date(),
-    });
+    try {
+      await db.rawMaterials.update(mat.id, {
+        currentQty: wAvg.newQuantity,
+        avgCost: wAvg.newAverageCost,
+        lastPurchasePrice: unitPrice,
+        updatedAt: new Date(),
+      });
 
-    await db.inventoryTransactions.add({
-      materialId: mat.id,
-      materialName: mat.name,
-      unit: mat.unit,
-      date: new Date(),
-      type: 'in_purchase',
-      quantity: qty,
-      unitPrice,
-      totalPrice: totalPurchasePrice,
-      balanceQtyAfter: wAvg.newQuantity,
-      balanceValueAfter: wAvg.totalInventoryValue,
-      personId: supplier?.id,
-      personName: supplier?.name || 'خرید مستقیم بازار',
-      paymentMethod: buyPaymentMethod,
-      bankName: buyPaymentMethod === 'bank' ? selectedBank?.bankName : undefined,
-      description:
-        buyDescription.trim() ||
-        `خرید ${qty} ${mat.unit} ${mat.name} با فی ${formatCurrency(unitPrice)}`,
-    });
+      await db.inventoryTransactions.add({
+        materialId: mat.id,
+        materialName: mat.name,
+        unit: mat.unit,
+        date: new Date(),
+        type: 'in_purchase',
+        quantity: qty,
+        unitPrice,
+        totalPrice: totalPurchasePrice,
+        balanceQtyAfter: wAvg.newQuantity,
+        balanceValueAfter: wAvg.totalInventoryValue,
+        personId: supplier?.id,
+        personName: supplier?.name || 'خرید مستقیم بازار',
+        paymentMethod: buyPaymentMethod,
+        bankName: buyPaymentMethod === 'bank' ? selectedBank?.bankName : undefined,
+        description:
+          buyDescription.trim() ||
+          `خرید ${qty} ${mat.unit} ${mat.name} با فی ${formatCurrency(unitPrice)}`,
+        fiscalYearId: selectedFiscalYear?.id,
+      });
 
-    // Record automatic double-entry voucher
-    if (buyPaymentMethod === 'bank' && selectedBank) {
-      await recordJournalVoucher({
-        date: new Date(),
-        description: `فاکتور خرید انبار: ${qty} ${mat.unit} ${mat.name} (پرداخت از ${selectedBank.bankName})`,
-        type: 'auto_purchase',
-        bankId: selectedBank.id,
-        bankName: selectedBank.bankName,
-        lines: [
-          {
-            accountCode: '105',
-            accountName: 'موجودی مواد اولیه انبار',
-            debit: totalPurchasePrice,
-            credit: 0,
-            description: `ورود ${qty} ${mat.unit} ${mat.name} به انبار`,
-          },
-          {
-            accountCode: '102',
-            accountName: 'موجودی بانک‌ها و کارتخوان‌ها',
-            debit: 0,
-            credit: totalPurchasePrice,
-            description: `پرداخت از ${selectedBank.bankName}`,
-          },
-        ],
-      });
-    } else if (buyPaymentMethod === 'cash') {
-      await recordJournalVoucher({
-        date: new Date(),
-        description: `فاکتور خرید نقدی انبار: ${qty} ${mat.unit} ${mat.name}`,
-        type: 'auto_purchase',
-        lines: [
-          {
-            accountCode: '105',
-            accountName: 'موجودی مواد اولیه انبار',
-            debit: totalPurchasePrice,
-            credit: 0,
-            description: `ورود ${qty} ${mat.unit} ${mat.name} به انبار`,
-          },
-          {
-            accountCode: '101',
-            accountName: 'صندوق نقدی رستوران',
-            debit: 0,
-            credit: totalPurchasePrice,
-            description: 'پرداخت از صندوق نقدی',
-          },
-        ],
-      });
-    } else {
-      // Credit from supplier
-      await recordJournalVoucher({
-        date: new Date(),
-        description: `فاکتور خرید نسیه انبار: ${qty} ${mat.unit} ${mat.name} از ${supplier?.name || 'تأمین‌کننده'}`,
-        type: 'auto_purchase',
-        lines: [
-          {
-            accountCode: '105',
-            accountName: 'موجودی مواد اولیه انبار',
-            debit: totalPurchasePrice,
-            credit: 0,
-            description: `ورود ${qty} ${mat.unit} ${mat.name} به انبار`,
-          },
-          {
-            accountCode: '201',
-            accountName: 'حساب‌های پرداختنی (تأمین‌کنندگان و پرسنل)',
-            personId: supplier?.id,
-            personName: supplier?.name || 'تأمین‌کننده',
-            debit: 0,
-            credit: totalPurchasePrice,
-            description: `طلب تأمین‌کننده بابت خرید ${mat.name}`,
-          },
-        ],
-      });
+      // Record automatic double-entry voucher
+      if (buyPaymentMethod === 'bank' && selectedBank) {
+        await recordJournalVoucher({
+          date: new Date(),
+          description: `فاکتور خرید انبار: ${qty} ${mat.unit} ${mat.name} (پرداخت از ${selectedBank.bankName})`,
+          type: 'auto_purchase',
+          bankId: selectedBank.id,
+          bankName: selectedBank.bankName,
+          lines: [
+            {
+              accountCode: '105',
+              accountName: 'موجودی مواد اولیه انبار',
+              debit: totalPurchasePrice,
+              credit: 0,
+              description: `ورود ${qty} ${mat.unit} ${mat.name} به انبار`,
+            },
+            {
+              accountCode: '102',
+              accountName: 'موجودی بانک‌ها و کارتخوان‌ها',
+              debit: 0,
+              credit: totalPurchasePrice,
+              description: `پرداخت از ${selectedBank.bankName}`,
+            },
+          ],
+        });
+      } else if (buyPaymentMethod === 'cash') {
+        await recordJournalVoucher({
+          date: new Date(),
+          description: `فاکتور خرید نقدی انبار: ${qty} ${mat.unit} ${mat.name}`,
+          type: 'auto_purchase',
+          lines: [
+            {
+              accountCode: '105',
+              accountName: 'موجودی مواد اولیه انبار',
+              debit: totalPurchasePrice,
+              credit: 0,
+              description: `ورود ${qty} ${mat.unit} ${mat.name} به انبار`,
+            },
+            {
+              accountCode: '101',
+              accountName: 'صندوق نقدی رستوران',
+              debit: 0,
+              credit: totalPurchasePrice,
+              description: 'پرداخت از صندوق نقدی',
+            },
+          ],
+        });
+      } else {
+        // Credit from supplier
+        await recordJournalVoucher({
+          date: new Date(),
+          description: `فاکتور خرید نسیه انبار: ${qty} ${mat.unit} ${mat.name} از ${supplier?.name || 'تأمین‌کننده'}`,
+          type: 'auto_purchase',
+          lines: [
+            {
+              accountCode: '105',
+              accountName: 'موجودی مواد اولیه انبار',
+              debit: totalPurchasePrice,
+              credit: 0,
+              description: `ورود ${qty} ${mat.unit} ${mat.name} به انبار`,
+            },
+            {
+              accountCode: '201',
+              accountName: 'حساب‌های پرداختنی (تأمین‌کنندگان و پرسنل)',
+              personId: supplier?.id,
+              personName: supplier?.name || 'تأمین‌کننده',
+              debit: 0,
+              credit: totalPurchasePrice,
+              description: `طلب تأمین‌کننده بابت خرید ${mat.name}`,
+            },
+          ],
+        });
+      }
+
+      await pushToCentralServer(false);
+      setBuyQty('10');
+      setBuyUnitPrice('');
+      setBuyDescription('');
+      showToast(
+        `خرید ${qty} ${mat.unit} ${mat.name} ثبت شد، میانگین موزون قیمت بروزرسانی گردید و سند حسابداری صادر شد.`
+      );
+    } catch (err: any) {
+      if (err instanceof FiscalYearLockedError) {
+        showLockToast(err.message);
+      } else {
+        showLockToast(err?.message || 'خطا در ثبت فاکتور خرید.');
+      }
     }
-
-    await pushToCentralServer(false);
-    setBuyQty('10');
-    setBuyUnitPrice('');
-    setBuyDescription('');
-    showToast(
-      `خرید ${qty} ${mat.unit} ${mat.name} ثبت شد، میانگین موزون قیمت بروزرسانی گردید و سند حسابداری صادر شد.`
-    );
   };
 
   const handleRecordWaste = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isViewingClosedYear || isDateInClosedYear(new Date())) {
+      showLockToast('در سال مالی بسته شده امکان ثبت خروج یا ضایعات جدید وجود ندارد.');
+      return;
+    }
     const targetMatId = wasteMatId || materials[0]?.id;
     const mat = materials.find((m) => m.id === Number(targetMatId));
     const qty = Number(wasteQty);
@@ -453,49 +513,58 @@ export default function InventoryAndKardexTab({
     const totalCost = Math.round(actualOut * mat.avgCost);
     const newVal = Math.round(newQty * mat.avgCost);
 
-    await db.rawMaterials.update(mat.id, {
-      currentQty: newQty,
-      updatedAt: new Date(),
-    });
+    try {
+      await db.rawMaterials.update(mat.id, {
+        currentQty: newQty,
+        updatedAt: new Date(),
+      });
 
-    await db.inventoryTransactions.add({
-      materialId: mat.id,
-      materialName: mat.name,
-      unit: mat.unit,
-      date: new Date(),
-      type: 'out_manual_waste',
-      quantity: actualOut,
-      unitPrice: mat.avgCost,
-      totalPrice: totalCost,
-      balanceQtyAfter: newQty,
-      balanceValueAfter: newVal,
-      description: wasteReason || 'ثبت خروج دستی / ضایعات انبار',
-    });
+      await db.inventoryTransactions.add({
+        materialId: mat.id,
+        materialName: mat.name,
+        unit: mat.unit,
+        date: new Date(),
+        type: 'out_manual_waste',
+        quantity: actualOut,
+        unitPrice: mat.avgCost,
+        totalPrice: totalCost,
+        balanceQtyAfter: newQty,
+        balanceValueAfter: newVal,
+        description: wasteReason || 'ثبت خروج دستی / ضایعات انبار',
+        fiscalYearId: selectedFiscalYear?.id,
+      });
 
-    await recordJournalVoucher({
-      date: new Date(),
-      description: `ثبت خروج / ضایعات انبار: ${actualOut} ${mat.unit} ${mat.name}`,
-      type: 'auto_expense',
-      lines: [
-        {
-          accountCode: '608',
-          accountName: 'هزینه ضایعات و دورریز مواد غذایی',
-          debit: totalCost,
-          credit: 0,
-          description: wasteReason,
-        },
-        {
-          accountCode: '105',
-          accountName: 'موجودی مواد اولیه انبار',
-          debit: 0,
-          credit: totalCost,
-          description: `کسر ${actualOut} ${mat.unit} ${mat.name} از انبار`,
-        },
-      ],
-    });
+      await recordJournalVoucher({
+        date: new Date(),
+        description: `ثبت خروج / ضایعات انبار: ${actualOut} ${mat.unit} ${mat.name}`,
+        type: 'auto_expense',
+        lines: [
+          {
+            accountCode: '608',
+            accountName: 'هزینه ضایعات و دورریز مواد غذایی',
+            debit: totalCost,
+            credit: 0,
+            description: wasteReason,
+          },
+          {
+            accountCode: '105',
+            accountName: 'موجودی مواد اولیه انبار',
+            debit: 0,
+            credit: totalCost,
+            description: `کسر ${actualOut} ${mat.unit} ${mat.name} از انبار`,
+          },
+        ],
+      });
 
-    await pushToCentralServer(false);
-    showToast(`خروج ${actualOut} ${mat.unit} ${mat.name} در کاردکس و سند هزینه ضایعات ثبت شد.`);
+      await pushToCentralServer(false);
+      showToast(`خروج ${actualOut} ${mat.unit} ${mat.name} در کاردکس و سند هزینه ضایعات ثبت شد.`);
+    } catch (err: any) {
+      if (err instanceof FiscalYearLockedError) {
+        showLockToast(err.message);
+      } else {
+        showLockToast(err?.message || 'خطا در ثبت ضایعات.');
+      }
+    }
   };
 
   return (
@@ -541,6 +610,22 @@ export default function InventoryAndKardexTab({
           </button>
         </div>
       </div>
+
+      {isViewingClosedYear && (
+        <div className="p-3.5 bg-amber-50 border border-amber-300 text-amber-900 rounded-xl text-xs font-bold flex items-center gap-2">
+          <Lock size={16} className="shrink-0 text-amber-700" />
+          <span>
+            سال مالی «{selectedFiscalYear?.title}» بسته شده است. کاردکس و فاکتورهای خرید این سال فقط جهت مشاهده هستند و قابل تغییر نیستند.
+          </span>
+        </div>
+      )}
+
+      {lockErrorMsg && (
+        <div className="p-3.5 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl text-xs font-bold flex items-center gap-2">
+          <AlertCircle size={16} className="shrink-0" />
+          <span>{lockErrorMsg}</span>
+        </div>
+      )}
 
       {feedbackMsg && (
         <div className="p-3.5 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl text-xs font-bold flex items-center gap-2">
@@ -626,10 +711,11 @@ export default function InventoryAndKardexTab({
             </div>
             <button
               type="submit"
-              className="w-full py-2.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+              disabled={isViewingClosedYear}
+              className="w-full py-2.5 bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 disabled:cursor-not-allowed text-white rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
             >
-              <Plus size={15} />
-              <span>ثبت ماده اولیه جدید</span>
+              {isViewingClosedYear ? <Lock size={15} /> : <Plus size={15} />}
+              <span>{isViewingClosedYear ? 'قفل شده (سال مالی بسته)' : 'ثبت ماده اولیه جدید'}</span>
             </button>
           </form>
 
@@ -691,22 +777,26 @@ export default function InventoryAndKardexTab({
                             >
                               کاردکس
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => openEditMaterialModal(m)}
-                              className="p-1.5 text-blue-600 hover:bg-blue-50 rounded-lg cursor-pointer"
-                              title="ویرایش موجودی اول دوره و مشخصات کالا"
-                            >
-                              <Edit2 size={14} />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteMaterial(m)}
-                              className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
-                              title="حذف ماده اولیه"
-                            >
-                              <Trash2 size={14} />
-                            </button>
+                            {!isViewingClosedYear && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => openEditMaterialModal(m)}
+                                  className="p-1.5 text-blue-600 hover:bg-blue-50 rounded-lg cursor-pointer"
+                                  title="ویرایش موجودی اول دوره و مشخصات کالا"
+                                >
+                                  <Edit2 size={14} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteMaterial(m)}
+                                  className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
+                                  title="حذف ماده اولیه"
+                                >
+                                  <Trash2 size={14} />
+                                </button>
+                              </>
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -838,10 +928,15 @@ export default function InventoryAndKardexTab({
 
               <button
                 type="submit"
-                className="w-full py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-bold text-xs flex items-center justify-center gap-2 cursor-pointer"
+                disabled={isViewingClosedYear}
+                className="w-full py-3 bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white rounded-xl font-bold text-xs flex items-center justify-center gap-2 cursor-pointer"
               >
-                <CheckCircle2 size={16} />
-                <span>ثبت ورود کالا به انبار و صدور سند حسابداری</span>
+                {isViewingClosedYear ? <Lock size={16} /> : <CheckCircle2 size={16} />}
+                <span>
+                  {isViewingClosedYear
+                    ? 'قفل شده (سال مالی بسته)'
+                    : 'ثبت ورود کالا به انبار و صدور سند حسابداری'}
+                </span>
               </button>
             </form>
 
@@ -896,9 +991,15 @@ export default function InventoryAndKardexTab({
               </div>
               <button
                 type="submit"
-                className="w-full py-2.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl font-bold text-xs cursor-pointer"
+                disabled={isViewingClosedYear}
+                className="w-full py-2.5 bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white rounded-xl font-bold text-xs cursor-pointer flex items-center justify-center gap-1.5"
               >
-                ثبت خروج از انبار و منظور در هزینه ضایعات
+                {isViewingClosedYear && <Lock size={14} />}
+                <span>
+                  {isViewingClosedYear
+                    ? 'قفل شده (سال مالی بسته)'
+                    : 'ثبت خروج از انبار و منظور در هزینه ضایعات'}
+                </span>
               </button>
             </form>
           </div>
@@ -961,24 +1062,28 @@ export default function InventoryAndKardexTab({
                       </td>
                       <td className="py-2.5 px-3 text-slate-600 max-w-xs truncate">{tx.description}</td>
                       <td className="py-2.5 px-3 text-center">
-                        <div className="flex items-center justify-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => openEditTxModal(tx)}
-                            className="p-1.5 text-blue-600 hover:bg-blue-50 rounded-lg cursor-pointer"
-                            title="ویرایش فاکتور خرید / موجودی اولیه"
-                          >
-                            <Edit2 size={14} />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteTx(tx)}
-                            className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
-                            title="حذف فاکتور خرید"
-                          >
-                            <Trash2 size={14} />
-                          </button>
-                        </div>
+                        {!isViewingClosedYear && !isDateInClosedYear(tx.date, tx.fiscalYearId) ? (
+                          <div className="flex items-center justify-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => openEditTxModal(tx)}
+                              className="p-1.5 text-blue-600 hover:bg-blue-50 rounded-lg cursor-pointer"
+                              title="ویرایش فاکتور خرید / موجودی اولیه"
+                            >
+                              <Edit2 size={14} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteTx(tx)}
+                              className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
+                              title="حذف فاکتور خرید"
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </div>
+                        ) : (
+                          <Lock size={13} className="inline text-slate-300" />
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -1084,24 +1189,28 @@ export default function InventoryAndKardexTab({
                         {tx.description}
                       </td>
                       <td className="py-2.5 px-3 text-center">
-                        <div className="flex items-center justify-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => openEditTxModal(tx)}
-                            className="p-1.5 text-blue-600 hover:bg-blue-50 rounded-lg cursor-pointer"
-                            title="ویرایش گردش انبار"
-                          >
-                            <Edit2 size={14} />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteTx(tx)}
-                            className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
-                            title="حذف گردش انبار"
-                          >
-                            <Trash2 size={14} />
-                          </button>
-                        </div>
+                        {!isViewingClosedYear && !isDateInClosedYear(tx.date, tx.fiscalYearId) ? (
+                          <div className="flex items-center justify-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => openEditTxModal(tx)}
+                              className="p-1.5 text-blue-600 hover:bg-blue-50 rounded-lg cursor-pointer"
+                              title="ویرایش گردش انبار"
+                            >
+                              <Edit2 size={14} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteTx(tx)}
+                              className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
+                              title="حذف گردش انبار"
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </div>
+                        ) : (
+                          <Lock size={13} className="inline text-slate-300" />
+                        )}
                       </td>
                     </tr>
                   );

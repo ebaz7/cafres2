@@ -1,4 +1,4 @@
-import { db, AppSettings } from './db';
+import { db, AppSettings, ensureDefaultFiscalYear, ensureFiscalSystemAccounts } from './db';
 import {
   DEFAULT_CHART_OF_ACCOUNTS,
   formatNumberThreeDigits,
@@ -525,6 +525,7 @@ export const exportDB = async (
       productionRecipes: await db.productionRecipes.toArray(),
       kitchenProductions: await db.kitchenProductions.toArray(),
       cashClosures: await db.cashClosures.toArray(),
+      fiscalYears: await db.fiscalYears.toArray(),
       appUsers: await db.appUsers.toArray(),
     };
   }
@@ -606,7 +607,7 @@ export const importDB = async (contentString: string): Promise<void> => {
     // Helper function to safely parse all date fields and stamp fresh _updatedAtMs on restored records
     const parseDatesInArray = (arr: any[]): any[] => {
       if (!Array.isArray(arr)) return [];
-      const dateFields = ['createdAt', 'updatedAt', 'date', 'closedAt', 'issueDate', 'dueDate', 'employmentStartDate'];
+      const dateFields = ['createdAt', 'updatedAt', 'date', 'closedAt', 'issueDate', 'dueDate', 'employmentStartDate', 'startDate', 'endDate', 'closingCutoffDate'];
       return arr.map((item) => {
         if (!item || typeof item !== 'object') return item;
         const copy = { ...item };
@@ -642,6 +643,7 @@ export const importDB = async (contentString: string): Promise<void> => {
         productionRecipes: 'productionRecipes',
         kitchenProductions: 'kitchenProductions',
         cashClosures: 'cashClosures',
+        fiscalYears: 'fiscalYears',
       };
 
       for (const [key, tableName] of Object.entries(tableMap)) {
@@ -664,6 +666,9 @@ export const importDB = async (contentString: string): Promise<void> => {
               }
             }
           }
+        } else if (tableName === 'fiscalYears') {
+          // Legacy pre-fiscal-year backups omit `fiscalYears`; clear stale local fiscal years so ensureDefaultFiscalYear() anchors it cleanly to 1405
+          await table.clear();
         }
       }
 
@@ -714,6 +719,13 @@ export const importDB = async (contentString: string): Promise<void> => {
       }
     } catch (e) {
       console.warn('Auto-sync menu notice:', e);
+    }
+
+    try {
+      await ensureFiscalSystemAccounts();
+      await ensureDefaultFiscalYear();
+    } catch (e) {
+      console.warn('Post-import fiscal year check notice:', e);
     }
 
     // Immediately overwrite central_db.json and latest_db_backup.json on the central server

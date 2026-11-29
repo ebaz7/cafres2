@@ -6,10 +6,12 @@ import {
   recordKitchenProductionBatch,
   updateKitchenProductionBatch,
   deleteKitchenProductionBatch,
+  FiscalYearLockedError,
 } from '../../lib/db';
 import { calculateKitchenBatchProduction } from '../../lib/accountingEngine';
 import { formatCurrency, formatNumber } from '../../lib/utils';
 import { pushToCentralServer } from '../../lib/networkSync';
+import { useFiscalYear } from '../../lib/useFiscalYear';
 import FormattedNumberInput from '../Common/FormattedNumberInput';
 import { format } from 'date-fns-jalali';
 import {
@@ -28,6 +30,7 @@ import {
   X,
   Edit3,
   Trash2,
+  Lock,
 } from 'lucide-react';
 
 type MobileKitchenTab = 'input' | 'consumption' | 'history';
@@ -45,12 +48,23 @@ export default function KitchenProductionScreen({
   const settings = useLiveQuery(() => db.settings.toCollection().first());
   const hideCostPrice = settings?.hideCostPriceFromKitchen ?? false;
 
+  const { selectedFiscalYear, isViewingClosedYear, filterBySelectedYear, isDateInClosedYear } =
+    useFiscalYear();
   const menuItems = useLiveQuery(() => db.menuItems.toArray()) || [];
   const categories = useLiveQuery(() => db.categories.toArray()) || [];
   const recipes = useLiveQuery(() => db.productionRecipes.toArray()) || [];
   const materials = useLiveQuery(() => db.rawMaterials.toArray()) || [];
-  const productionLogs =
+  const rawProductionLogs =
     useLiveQuery(() => db.kitchenProductions.orderBy('createdAt').reverse().toArray()) || [];
+  const productionLogs = useMemo(
+    () =>
+      filterBySelectedYear(
+        rawProductionLogs,
+        (l) => l.createdAt,
+        (l) => l.fiscalYearId
+      ),
+    [rawProductionLogs, filterBySelectedYear]
+  );
 
   const [mobileTab, setMobileTab] = useState<MobileKitchenTab>('input');
   const [selectedCategoryId, setSelectedCategoryId] = useState<number | 'all'>('all');
@@ -180,6 +194,10 @@ export default function KitchenProductionScreen({
   };
 
   const handleStartEditBatch = (batch: KitchenProductionBatch) => {
+    if (isViewingClosedYear || isDateInClosedYear(batch.createdAt, batch.fiscalYearId)) {
+      showNotice('error', 'پارت‌های تولید متعلق به سال مالی بسته شده قابل ویرایش نیستند.');
+      return;
+    }
     if (!canEditProduction) {
       showNotice('error', 'شما مجوز ویرایش پارت‌های تولید آشپزخانه را ندارید.');
       return;
@@ -203,6 +221,10 @@ export default function KitchenProductionScreen({
   };
 
   const handleDeleteBatch = async (batch: KitchenProductionBatch) => {
+    if (isViewingClosedYear || isDateInClosedYear(batch.createdAt, batch.fiscalYearId)) {
+      showNotice('error', 'پارت‌های تولید متعلق به سال مالی بسته شده قابل حذف یا ابطال نیستند.');
+      return;
+    }
     if (!canDeleteProduction || !batch.id) {
       showNotice('error', 'شما مجوز حذف پارت تولید را ندارید.');
       return;
@@ -220,13 +242,23 @@ export default function KitchenProductionScreen({
         'success',
         `پارت تولید #${batch.batchNumber} حذف و ابطال شد؛ مواد اولیه مصرفی به موجودی انبار برگشت داده شد و سند حسابداری آن حذف گردید.`
       );
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      showNotice('error', 'خطا در حذف پارت تولید.');
+      showNotice(
+        'error',
+        err instanceof FiscalYearLockedError ? err.message : 'خطا در حذف پارت تولید.'
+      );
     }
   };
 
   const handleRecordProduction = async () => {
+    if (isViewingClosedYear || isDateInClosedYear(new Date())) {
+      showNotice(
+        'error',
+        `سال مالی «${selectedFiscalYear?.title || ''}» بسته شده است و امکان ثبت پارت تولید جدید در آن وجود ندارد.`
+      );
+      return;
+    }
     if (batchSummary.totalPortionsProduced <= 0) {
       showNotice('error', 'لطفاً ابتدا تعداد تولید حداقل یکی از محصولات منو را وارد کنید.');
       return;
@@ -286,9 +318,12 @@ export default function KitchenProductionScreen({
       setQuantities({});
       setNotes('');
       setMobileTab('history');
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      showNotice('error', 'خطا در ثبت تولید آشپزخانه.');
+      showNotice(
+        'error',
+        err instanceof FiscalYearLockedError ? err.message : 'خطا در ثبت تولید آشپزخانه.'
+      );
     } finally {
       setIsSubmitting(false);
     }
@@ -379,6 +414,15 @@ export default function KitchenProductionScreen({
           </div>
         </div>
       </div>
+
+      {isViewingClosedYear && (
+        <div className="mx-3 md:mx-6 mt-2 p-2.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 flex items-center gap-2 text-xs font-bold shrink-0">
+          <Lock size={16} className="shrink-0 text-amber-700" />
+          <span>
+            سال مالی «{selectedFiscalYear?.title}» بسته شده است. سوابق تولید آشپزخانه فقط‌خواندنی است و ثبت یا ویرایش تولید در این نما غیرفعال است.
+          </span>
+        </div>
+      )}
 
       {feedback && (
         <div
@@ -772,17 +816,19 @@ export default function KitchenProductionScreen({
 
               <button
                 type="button"
-                disabled={batchSummary.totalPortionsProduced === 0 || isSubmitting}
+                disabled={batchSummary.totalPortionsProduced === 0 || isSubmitting || isViewingClosedYear}
                 onClick={handleRecordProduction}
-                className={`flex-1 py-2.5 disabled:bg-slate-300 text-white rounded-xl font-bold text-xs md:text-sm shadow-xs transition flex items-center justify-center gap-2 cursor-pointer ${
+                className={`flex-1 py-2.5 disabled:bg-slate-300 disabled:cursor-not-allowed text-white rounded-xl font-bold text-xs md:text-sm shadow-xs transition flex items-center justify-center gap-2 cursor-pointer ${
                   editingBatch
                     ? 'bg-blue-600 hover:bg-blue-700'
                     : 'bg-orange-600 hover:bg-orange-700'
                 }`}
               >
-                <ChefHat size={17} />
+                {isViewingClosedYear ? <Lock size={17} /> : <ChefHat size={17} />}
                 <span>
-                  {editingBatch
+                  {isViewingClosedYear
+                    ? 'قفل شده (سال مالی بسته شده)'
+                    : editingBatch
                     ? `ذخیره ویرایش پارت تولید #${editingBatch.batchNumber}`
                     : 'ثبت تولید آشپزخانه و کسر اتوماتیک مواد از انبار'}
                 </span>
@@ -882,7 +928,9 @@ export default function KitchenProductionScreen({
                     )}
 
                     {/* Permission-gated Edit & Delete/Cancel buttons */}
-                    {(canEditProduction || canDeleteProduction) && (
+                    {(canEditProduction || canDeleteProduction) &&
+                      !isViewingClosedYear &&
+                      !isDateInClosedYear(log.createdAt, log.fiscalYearId) && (
                       <div className="pt-1.5 border-t border-slate-200/80">
                         {confirmDeleteBatchId === log.id ? (
                           <div className="p-2 rounded-lg bg-rose-50 border border-rose-200 space-y-1.5">

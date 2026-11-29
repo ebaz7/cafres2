@@ -13,6 +13,8 @@ import {
   JournalLine,
   validateDoubleEntryLines,
 } from '../../lib/accountingEngine';
+import { FiscalYearLockedError } from '../../lib/fiscalYearEngine';
+import { useFiscalYear } from '../../lib/useFiscalYear';
 import { formatCurrency, getCurrencyLabel } from '../../lib/utils';
 import { pushToCentralServer } from '../../lib/networkSync';
 import AccountAutocompleteSelect from '../Common/AccountAutocompleteSelect';
@@ -31,6 +33,7 @@ import {
   Edit2,
   X,
   Save,
+  Lock,
 } from 'lucide-react';
 
 interface Props {
@@ -40,7 +43,9 @@ interface Props {
 }
 
 export default function ChartAndJournalTab({ accounts, persons, vouchers }: Props) {
+  const { isViewingClosedYear, isDateInClosedYear } = useFiscalYear();
   const [subView, setSubView] = useState<'new_voucher' | 'ledger' | 'chart'>('new_voucher');
+  const [trialBalanceMode, setTrialBalanceMode] = useState<'pre_close' | 'post_close'>('pre_close');
   const [feedback, setFeedback] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -85,10 +90,14 @@ export default function ChartAndJournalTab({ accounts, persons, vouchers }: Prop
   const validation = useMemo(() => validateDoubleEntryLines(lines), [lines]);
   const currencyLabel = getCurrencyLabel();
 
-  // Compute account balances across all vouchers
+  // Compute account balances across vouchers (respects pre-close vs post-close trial balance on closed fiscal years)
   const accountBalances = useMemo(() => {
     const map = new Map<string, { debit: number; credit: number }>();
-    for (const v of vouchers) {
+    const sourceVouchers =
+      isViewingClosedYear && trialBalanceMode === 'pre_close'
+        ? vouchers.filter((v) => v.type !== 'closing_temp' && v.type !== 'closing_final')
+        : vouchers;
+    for (const v of sourceVouchers) {
       for (const l of v.lines) {
         const cur = map.get(l.accountCode) || { debit: 0, credit: 0 };
         cur.debit += Number(l.debit) || 0;
@@ -97,7 +106,7 @@ export default function ChartAndJournalTab({ accounts, persons, vouchers }: Prop
       }
     }
     return map;
-  }, [vouchers]);
+  }, [vouchers, isViewingClosedYear, trialBalanceMode]);
 
   const filteredChartAccounts = useMemo(() => {
     const q = chartSearchQuery.trim().toLowerCase();
@@ -169,6 +178,10 @@ export default function ChartAndJournalTab({ accounts, persons, vouchers }: Prop
   };
 
   const handleStartEditVoucher = (v: JournalVoucher) => {
+    if (isViewingClosedYear || isDateInClosedYear(v.date, v.fiscalYearId)) {
+      setErrorMsg('اسناد متعلق به سال مالی بسته شده قابل ویرایش نیستند.');
+      return;
+    }
     setEditingVoucher(v);
     setVoucherDesc(v.description);
     setLines(v.lines.map((l) => ({ ...l })));
@@ -199,6 +212,10 @@ export default function ChartAndJournalTab({ accounts, persons, vouchers }: Prop
 
   const handleDeleteVoucher = async (v: JournalVoucher) => {
     if (!v.id) return;
+    if (isViewingClosedYear || isDateInClosedYear(v.date, v.fiscalYearId)) {
+      setErrorMsg('اسناد متعلق به سال مالی بسته شده غیرقابل حذف هستند.');
+      return;
+    }
     if (
       !window.confirm(
         `آیا از حذف کامل سند حسابداری شماره #${v.voucherNumber} (${v.description}) اطمینان دارید؟ تراز حساب‌ها و موجودی بانک به صورت خودکار اصلاح خواهد شد.`
@@ -206,41 +223,60 @@ export default function ChartAndJournalTab({ accounts, persons, vouchers }: Prop
     ) {
       return;
     }
-    await deleteJournalVoucherAndSyncBanks(v.id);
-    await pushToCentralServer(false);
-    if (editingVoucher?.id === v.id) {
-      handleCancelEditVoucher();
+    try {
+      await deleteJournalVoucherAndSyncBanks(v.id);
+      await pushToCentralServer(false);
+      if (editingVoucher?.id === v.id) {
+        handleCancelEditVoucher();
+      }
+      showToast(`سند شماره #${v.voucherNumber} حذف شد و تراز حساب‌ها اصلاح گردید.`);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'خطا در حذف سند حسابداری.');
     }
-    showToast(`سند شماره #${v.voucherNumber} حذف شد و تراز حساب‌ها اصلاح گردید.`);
   };
 
   const handleSaveManualVoucher = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
+    if (
+      isViewingClosedYear ||
+      isDateInClosedYear(editingVoucher?.date || new Date(), editingVoucher?.fiscalYearId)
+    ) {
+      setErrorMsg('سال مالی بسته شده است و امکان ثبت یا ویرایش سند در این سال وجود ندارد.');
+      return;
+    }
     if (!validation.isValid) {
       setErrorMsg(validation.error || 'سند تراز نیست.');
       return;
     }
 
-    if (editingVoucher && editingVoucher.id) {
-      await updateJournalVoucherAndSyncBanks(editingVoucher.id, {
-        description: voucherDesc.trim() || editingVoucher.description,
-        lines,
-      });
-      await pushToCentralServer(false);
-      showToast(`تغییرات سند حسابداری شماره #${editingVoucher.voucherNumber} با موفقیت ذخیره شد.`);
-      handleCancelEditVoucher();
-      setSubView('ledger');
-    } else {
-      await recordJournalVoucher({
-        date: new Date(),
-        description: voucherDesc.trim() || 'سند حسابداری دوبل دستی',
-        type: 'manual',
-        lines,
-      });
-      await pushToCentralServer(false);
-      setVoucherDesc('');
-      showToast('سند حسابداری دوبل با موفقیت در دفتر روزنامه و کل ثبت شد.');
+    try {
+      if (editingVoucher && editingVoucher.id) {
+        await updateJournalVoucherAndSyncBanks(editingVoucher.id, {
+          description: voucherDesc.trim() || editingVoucher.description,
+          lines,
+        });
+        await pushToCentralServer(false);
+        showToast(`تغییرات سند حسابداری شماره #${editingVoucher.voucherNumber} با موفقیت ذخیره شد.`);
+        handleCancelEditVoucher();
+        setSubView('ledger');
+      } else {
+        await recordJournalVoucher({
+          date: new Date(),
+          description: voucherDesc.trim() || 'سند حسابداری دوبل دستی',
+          type: 'manual',
+          lines,
+        });
+        await pushToCentralServer(false);
+        setVoucherDesc('');
+        showToast('سند حسابداری دوبل با موفقیت در دفتر روزنامه و کل ثبت شد.');
+      }
+    } catch (err: any) {
+      if (err instanceof FiscalYearLockedError) {
+        setErrorMsg(err.message);
+      } else {
+        setErrorMsg(err?.message || 'خطا در ثبت سند حسابداری.');
+      }
     }
   };
 
@@ -421,6 +457,15 @@ export default function ChartAndJournalTab({ accounts, persons, vouchers }: Prop
         </button>
       </div>
 
+      {isViewingClosedYear && (
+        <div className="p-3 bg-amber-50 border border-amber-300 text-amber-950 rounded-xl text-xs font-extrabold flex items-center gap-2">
+          <Lock size={16} className="text-amber-700 shrink-0" />
+          <span>
+            سال مالی انتخاب شده بسته شده است. کلیه اسناد این سال در حالت فقط خواندنی قرار دارند و قابل ویرایش، حذف یا صدور سند جدید نیستند.
+          </span>
+        </div>
+      )}
+
       {feedback && (
         <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl text-xs font-bold flex items-center gap-2">
           <CheckCircle2 size={16} />
@@ -440,7 +485,7 @@ export default function ChartAndJournalTab({ accounts, persons, vouchers }: Prop
           onSubmit={handleSaveManualVoucher}
           className={`bg-white p-4 md:p-5 rounded-2xl border space-y-4 shadow-2xs ${
             editingVoucher ? 'border-amber-400 ring-2 ring-amber-100' : 'border-slate-200'
-          }`}
+          } ${isViewingClosedYear ? 'opacity-70 pointer-events-none' : ''}`}
         >
           <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2 border-b border-slate-100 pb-3">
             <div>
@@ -724,13 +769,35 @@ export default function ChartAndJournalTab({ accounts, persons, vouchers }: Prop
             </div>
           </div>
           <div className="divide-y divide-slate-200 max-h-[65vh] overflow-y-auto">
-            {filteredVouchers.map((v) => (
+            {filteredVouchers.map((v) => {
+              const isVoucherLocked =
+                isViewingClosedYear ||
+                isDateInClosedYear(v.date, v.fiscalYearId) ||
+                v.type === 'closing_temp' ||
+                v.type === 'closing_final' ||
+                v.type === 'opening';
+              return (
               <div key={v.id} className="p-3.5 space-y-2 hover:bg-slate-50/50">
                 <div className="flex flex-wrap justify-between items-center gap-2 text-xs">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="font-mono font-black text-blue-700">
                       سند #{v.voucherNumber}
                     </span>
+                    {v.type === 'opening' && (
+                      <span className="px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-extrabold">
+                        سند افتتاحیه
+                      </span>
+                    )}
+                    {v.type === 'closing_temp' && (
+                      <span className="px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-extrabold">
+                        بستن حساب‌های موقت
+                      </span>
+                    )}
+                    {v.type === 'closing_final' && (
+                      <span className="px-2 py-0.5 rounded-md bg-rose-50 border border-rose-200 text-rose-800 text-[10px] font-extrabold">
+                        سند اختتامیه
+                      </span>
+                    )}
                     <span className="text-slate-400">·</span>
                     <span className="font-bold text-slate-900">{v.description}</span>
                   </div>
@@ -739,24 +806,33 @@ export default function ChartAndJournalTab({ accounts, persons, vouchers }: Prop
                     <span className="font-bold text-slate-800">
                       تراز: {formatCurrency(v.totalAmount)}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => handleStartEditVoucher(v)}
-                      className="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 rounded-lg font-sans font-bold text-[11px] flex items-center gap-1 cursor-pointer"
-                      title="ویرایش این سند حسابداری"
-                    >
-                      <Edit2 size={12} />
-                      <span>ویرایش سند</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteVoucher(v)}
-                      className="px-2.5 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-lg font-sans font-bold text-[11px] flex items-center gap-1 cursor-pointer"
-                      title="حذف این سند حسابداری"
-                    >
-                      <Trash2 size={12} />
-                      <span>حذف</span>
-                    </button>
+                    {isVoucherLocked ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 text-slate-500 font-sans font-bold text-[10.5px]">
+                        <Lock size={11} />
+                        <span>قفل سال مالی</span>
+                      </span>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleStartEditVoucher(v)}
+                          className="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 rounded-lg font-sans font-bold text-[11px] flex items-center gap-1 cursor-pointer"
+                          title="ویرایش این سند حسابداری"
+                        >
+                          <Edit2 size={12} />
+                          <span>ویرایش سند</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteVoucher(v)}
+                          className="px-2.5 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-lg font-sans font-bold text-[11px] flex items-center gap-1 cursor-pointer"
+                          title="حذف این سند حسابداری"
+                        >
+                          <Trash2 size={12} />
+                          <span>حذف</span>
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
                 <div className="bg-slate-50 rounded-xl border border-slate-200/80 overflow-x-auto">
@@ -791,7 +867,8 @@ export default function ChartAndJournalTab({ accounts, persons, vouchers }: Prop
                   </table>
                 </div>
               </div>
-            ))}
+              );
+            })}
             {filteredVouchers.length === 0 && (
               <div className="py-10 text-center text-xs text-slate-400">
                 سندی با مشخصات جستجو شده یافت نشد.
@@ -911,9 +988,38 @@ export default function ChartAndJournalTab({ accounts, persons, vouchers }: Prop
 
           <div className="lg:col-span-2 bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-2xs">
             <div className="p-3.5 bg-slate-50 border-b border-slate-200 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
-              <h3 className="text-xs md:text-sm font-extrabold text-slate-900">
-                جدول کدینگ استاندارد حسابداری و تراز آزمایشی سرفصل‌ها ({filteredChartAccounts.length})
-              </h3>
+              <div className="space-y-1">
+                <h3 className="text-xs md:text-sm font-extrabold text-slate-900">
+                  جدول کدینگ استاندارد حسابداری و تراز آزمایشی سرفصل‌ها ({filteredChartAccounts.length})
+                </h3>
+                {isViewingClosedYear && (
+                  <div className="flex items-center gap-1.5 text-[11px]">
+                    <span className="font-bold text-slate-500">حالت تراز آزمایشی:</span>
+                    <button
+                      type="button"
+                      onClick={() => setTrialBalanceMode('pre_close')}
+                      className={`px-2 py-0.5 rounded-md font-bold cursor-pointer ${
+                        trialBalanceMode === 'pre_close'
+                          ? 'bg-blue-600 text-white'
+                          : 'bg-white border border-slate-200 text-slate-700'
+                      }`}
+                    >
+                      پیش از بستن حساب‌ها
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTrialBalanceMode('post_close')}
+                      className={`px-2 py-0.5 rounded-md font-bold cursor-pointer ${
+                        trialBalanceMode === 'post_close'
+                          ? 'bg-slate-800 text-white'
+                          : 'bg-white border border-slate-200 text-slate-700'
+                      }`}
+                    >
+                      پس از اختتامیه (مانده صفر)
+                    </button>
+                  </div>
+                )}
+              </div>
               <div className="relative w-full sm:w-56">
                 <Search size={14} className="absolute right-3 top-2.5 text-slate-400" />
                 <input

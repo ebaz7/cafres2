@@ -311,3 +311,37 @@ CREATE TABLE IF NOT EXISTS "arka_sync_meta" (
 INSERT INTO "arka_sync_meta" ("key", "rev", "last_raw_reset_rev")
 VALUES ('global', 1, 0)
 ON CONFLICT ("key") DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS "fiscal_years" (
+  "id" serial PRIMARY KEY,
+  "code" text NOT NULL,
+  "title" text NOT NULL,
+  "start_date" timestamp NOT NULL,
+  "end_date" timestamp NOT NULL,
+  "status" text NOT NULL DEFAULT 'open',
+  "is_closed" boolean NOT NULL DEFAULT false,
+  "closed_at" timestamp,
+  "closing_cutoff_date" timestamp,
+  "closed_by_name" text,
+  "closing_temp_voucher_id" integer,
+  "closing_temp_voucher_number" integer,
+  "closing_final_voucher_id" integer,
+  "closing_final_voucher_number" integer,
+  "opening_voucher_id" integer,
+  "opening_voucher_number" integer,
+  "next_fiscal_year_id" integer,
+  "previous_fiscal_year_id" integer,
+  "closing_summary" jsonb,
+  "notes" text,
+  "created_at" timestamp NOT NULL DEFAULT now(),
+  "updated_at" timestamp DEFAULT now(),
+  "updated_at_ms" bigint NOT NULL DEFAULT 1
+);
+
+ALTER TABLE "orders" ADD COLUMN IF NOT EXISTS "fiscal_year_id" integer;
+ALTER TABLE "journal_vouchers" ADD COLUMN IF NOT EXISTS "fiscal_year_id" integer;
+ALTER TABLE "cheques" ADD COLUMN IF NOT EXISTS "fiscal_year_id" integer;
+ALTER TABLE "inventory_transactions" ADD COLUMN IF NOT EXISTS "fiscal_year_id" integer;
+ALTER TABLE "kitchen_productions" ADD COLUMN IF NOT EXISTS "fiscal_year_id" integer;
+ALTER TABLE "cash_closures" ADD COLUMN IF NOT EXISTS "fiscal_year_id" integer;
+

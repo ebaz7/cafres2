@@ -3,12 +3,14 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db, syncStaffMonthlySalaries } from '../../lib/db';
 import { classifyChequeDueStatus } from '../../lib/accountingEngine';
 import { setGlobalCurrencyUnit } from '../../lib/utils';
+import { useFiscalYear } from '../../lib/useFiscalYear';
 import PnLAndOverviewTab from './PnLAndOverviewTab';
 import CostingAndBOMTab from './CostingAndBOMTab';
 import InventoryAndKardexTab from './InventoryAndKardexTab';
 import ExpensesAndBankPayTab from './ExpensesAndBankPayTab';
 import PersonsAndChequesTab from './PersonsAndChequesTab';
 import ChartAndJournalTab from './ChartAndJournalTab';
+import FiscalYearTab from './FiscalYearTab';
 import {
   PieChart,
   Calculator,
@@ -16,6 +18,8 @@ import {
   Wallet,
   Users,
   BookOpen,
+  CalendarRange,
+  Lock,
 } from 'lucide-react';
 
 export type AccountingSubTab =
@@ -24,10 +28,18 @@ export type AccountingSubTab =
   | 'inventory'
   | 'expenses_bank'
   | 'persons_cheques'
-  | 'chart_journal';
+  | 'chart_journal'
+  | 'fiscal_year';
 
 export default function AccountingScreen() {
   const [activeSubTab, setActiveSubTab] = useState<AccountingSubTab>('overview_pnl');
+  const {
+    fiscalYears,
+    selectedFiscalYearId,
+    setSelectedFiscalYearId,
+    isViewingClosedYear,
+    filterBySelectedYear,
+  } = useFiscalYear();
 
   const settings = useLiveQuery(() => db.settings.toCollection().first());
   if (settings?.currencyUnit) {
@@ -44,17 +56,41 @@ export default function AccountingScreen() {
   const menuItems = useLiveQuery(() => db.menuItems.toArray()) || [];
   const recipes = useLiveQuery(() => db.productionRecipes.toArray()) || [];
 
+  const scopedVouchers = useMemo(
+    () => filterBySelectedYear(vouchers, (v) => v.date, (v) => v.fiscalYearId),
+    [vouchers, filterBySelectedYear]
+  );
+
+  const scopedTransactions = useMemo(
+    () => filterBySelectedYear(transactions, (t) => t.date, (t) => t.fiscalYearId),
+    [transactions, filterBySelectedYear]
+  );
+
+  const scopedCheques = useMemo(() => {
+    const byYear = filterBySelectedYear(
+      cheques,
+      (c) => c.issueDate || c.dueDate,
+      (c) => c.fiscalYearId
+    );
+    if (isViewingClosedYear) return byYear;
+    const existingIds = new Set(byYear.map((c) => c.id));
+    const carriedPending = cheques.filter(
+      (c) => c.status === 'pending' && c.id !== undefined && !existingIds.has(c.id)
+    );
+    return [...byYear, ...carriedPending];
+  }, [cheques, filterBySelectedYear, isViewingClosedYear]);
+
   useEffect(() => {
     syncStaffMonthlySalaries();
   }, [persons.length]);
 
   const urgentChequeCount = useMemo(() => {
     const now = new Date();
-    return cheques.filter((c) => {
+    return scopedCheques.filter((c) => {
       const { urgency } = classifyChequeDueStatus(c, now);
       return urgency === 'overdue' || urgency === 'due_today' || urgency === 'upcoming';
     }).length;
-  }, [cheques]);
+  }, [scopedCheques]);
 
   const navItems: Array<{
     id: AccountingSubTab;
@@ -73,6 +109,7 @@ export default function AccountingScreen() {
       badge: urgentChequeCount,
     },
     { id: 'chart_journal', label: 'کدینگ و سند دوبل حسابداری', icon: BookOpen },
+    { id: 'fiscal_year', label: 'سال مالی و بستن حساب‌ها', icon: CalendarRange },
   ];
 
   return (
@@ -80,7 +117,7 @@ export default function AccountingScreen() {
       {/* Top Accounting Hood Navigation Bar */}
       <div className="bg-white border-b border-slate-200 px-3 py-2 sm:px-6 sm:py-3.5 shrink-0">
         <div className="max-w-7xl mx-auto flex flex-col gap-1.5 sm:gap-3">
-          <div className="flex justify-between items-center">
+          <div className="flex flex-wrap justify-between items-center gap-2">
             <div>
               <h1 className="text-sm sm:text-xl font-extrabold text-slate-900 leading-tight">
                 واحد حسابداری و انبارداری آرکا
@@ -89,6 +126,35 @@ export default function AccountingScreen() {
                 طراحی شده به زبان ساده و روان همراه با صدور اتوماتیک اسناد حسابداری دوبل، کاردکس انبار و محاسبه دقیق بهای تمام شده
               </p>
             </div>
+
+            {fiscalYears.length > 0 && (
+              <div className="flex items-center gap-2 shrink-0">
+                {isViewingClosedYear && (
+                  <span className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-extrabold">
+                    <Lock size={12} />
+                    <span>بسته شده</span>
+                  </span>
+                )}
+                <select
+                  aria-label="فیلتر سال مالی حسابداری"
+                  value={selectedFiscalYearId ?? ''}
+                  onChange={(e) => setSelectedFiscalYearId(Number(e.target.value))}
+                  className={`min-h-[38px] px-3 py-1.5 rounded-xl border text-xs font-extrabold outline-hidden cursor-pointer ${
+                    isViewingClosedYear
+                      ? 'bg-amber-50 border-amber-300 text-amber-950'
+                      : 'bg-slate-50 border-slate-300 text-slate-800'
+                  }`}
+                >
+                  {fiscalYears.map((fy) => (
+                    <option key={fy.id} value={fy.id}>
+                      {fy.status === 'closed' || fy.isClosed
+                        ? `🔒 ${fy.title} (بسته)`
+                        : `🟢 ${fy.title} (جاری)`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
 
           {/* Scrollable Sub-Tabs Bar (Mobile & Desktop) */}
@@ -101,7 +167,7 @@ export default function AccountingScreen() {
                   key={item.id}
                   type="button"
                   onClick={() => setActiveSubTab(item.id)}
-                  className={`px-3 py-2 sm:py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all whitespace-nowrap shrink-0 border cursor-pointer ${
+                  className={`min-h-[40px] px-3 py-2 sm:py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all whitespace-nowrap shrink-0 border cursor-pointer ${
                     isActive
                       ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
                       : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
@@ -131,8 +197,8 @@ export default function AccountingScreen() {
           {activeSubTab === 'overview_pnl' && (
             <PnLAndOverviewTab
               accounts={accounts}
-              vouchers={vouchers}
-              cheques={cheques}
+              vouchers={scopedVouchers}
+              cheques={scopedCheques}
               banks={banks}
               materials={materials}
               onNavigateSubTab={(t) => setActiveSubTab(t as AccountingSubTab)}
@@ -150,7 +216,7 @@ export default function AccountingScreen() {
           {activeSubTab === 'inventory' && (
             <InventoryAndKardexTab
               materials={materials}
-              transactions={transactions}
+              transactions={scopedTransactions}
               persons={persons}
               banks={banks}
             />
@@ -161,16 +227,16 @@ export default function AccountingScreen() {
               accounts={accounts}
               banks={banks}
               persons={persons}
-              vouchers={vouchers}
+              vouchers={scopedVouchers}
             />
           )}
 
           {activeSubTab === 'persons_cheques' && (
             <PersonsAndChequesTab
               persons={persons}
-              cheques={cheques}
+              cheques={scopedCheques}
               banks={banks}
-              vouchers={vouchers}
+              vouchers={scopedVouchers}
             />
           )}
 
@@ -178,7 +244,17 @@ export default function AccountingScreen() {
             <ChartAndJournalTab
               accounts={accounts}
               persons={persons}
+              vouchers={scopedVouchers}
+            />
+          )}
+
+          {activeSubTab === 'fiscal_year' && (
+            <FiscalYearTab
+              accounts={accounts}
               vouchers={vouchers}
+              banks={banks}
+              persons={persons}
+              cheques={cheques}
             />
           )}
         </div>

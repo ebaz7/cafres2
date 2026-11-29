@@ -13,6 +13,7 @@ import {
   Minus,
   Save,
   ShieldAlert,
+  Lock,
 } from 'lucide-react';
 import {
   db,
@@ -21,9 +22,11 @@ import {
   BankAccount,
   deleteJournalVoucherAndSyncBanks,
   updateJournalVoucherAndSyncBanks,
+  FiscalYearLockedError,
 } from '../../lib/db';
 import { formatCurrency } from '../../lib/utils';
 import { pushToCentralServer, recordRecordDeletion, getNetworkNow } from '../../lib/networkSync';
+import { useFiscalYear } from '../../lib/useFiscalYear';
 
 interface InvoiceEditDeleteModalProps {
   order: Order | null;
@@ -84,6 +87,12 @@ export default function InvoiceEditDeleteModal({
     }
   }, [order]);
 
+  const { isDateInClosedYear } = useFiscalYear();
+  const lockedFiscalYear = order ? isDateInClosedYear(order.createdAt, order.fiscalYearId) : undefined;
+  const isLockedFiscalYear = Boolean(lockedFiscalYear);
+  const effectiveCanEdit = canEdit && !isLockedFiscalYear;
+  const effectiveCanDelete = canDelete && !isLockedFiscalYear;
+
   if (!order) return null;
 
   // Calculate Subtotal & Total
@@ -133,6 +142,12 @@ export default function InvoiceEditDeleteModal({
 
   // Handle Saving Edited Invoice
   const handleSaveChanges = async () => {
+    if (isLockedFiscalYear) {
+      setErrorMsg(
+        `این فاکتور در سال مالی بسته شده «${lockedFiscalYear?.title || ''}» ثبت شده و غیرقابل ویرایش است.`
+      );
+      return;
+    }
     if (!canEdit) {
       setErrorMsg('شما مجوز ویرایش فاکتورهای ثبت شده را ندارید.');
       return;
@@ -257,7 +272,11 @@ export default function InvoiceEditDeleteModal({
       setIsEditing(false);
       onClose();
     } catch (err: any) {
-      setErrorMsg(err?.message || 'خطا در ذخیره تغییرات فاکتور');
+      setErrorMsg(
+        err instanceof FiscalYearLockedError
+          ? err.message
+          : err?.message || 'خطا در ذخیره تغییرات فاکتور'
+      );
     } finally {
       setIsSaving(false);
     }
@@ -265,6 +284,12 @@ export default function InvoiceEditDeleteModal({
 
   // Handle Invoice Deletion
   const handleDeleteInvoice = async () => {
+    if (isLockedFiscalYear) {
+      setErrorMsg(
+        `این فاکتور در سال مالی بسته شده «${lockedFiscalYear?.title || ''}» ثبت شده و غیرقابل حذف است.`
+      );
+      return;
+    }
     if (!canDelete) {
       setErrorMsg('شما مجوز حذف کامل فاکتور را ندارید.');
       return;
@@ -296,7 +321,9 @@ export default function InvoiceEditDeleteModal({
       if (onOrderUpdated) onOrderUpdated();
       onClose();
     } catch (err: any) {
-      setErrorMsg(err?.message || 'خطا در حذف فاکتور');
+      setErrorMsg(
+        err instanceof FiscalYearLockedError ? err.message : err?.message || 'خطا در حذف فاکتور'
+      );
     } finally {
       setIsSaving(false);
     }
@@ -332,6 +359,15 @@ export default function InvoiceEditDeleteModal({
             <X size={20} />
           </button>
         </div>
+
+        {isLockedFiscalYear && (
+          <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-xs font-bold flex items-center gap-2 shrink-0">
+            <Lock size={16} className="shrink-0 text-amber-700" />
+            <span>
+              این فاکتور متعلق به سال مالی بسته شده «{lockedFiscalYear?.title}» است و امکان ویرایش یا حذف آن وجود ندارد.
+            </span>
+          </div>
+        )}
 
         {errorMsg && (
           <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold flex items-center gap-2">
@@ -651,17 +687,25 @@ export default function InvoiceEditDeleteModal({
         {/* Modal Action Buttons Footer */}
         <div className="border-t border-slate-100 pt-3 flex flex-wrap justify-between items-center gap-2 shrink-0">
           <div>
-            {!canEdit && !canDelete && (
-              <span className="text-[10px] text-amber-700 bg-amber-50 px-2 py-1 rounded-md font-bold">
-                ⚠️ فقط مشاهده (عدم داشتن دسترسی ویرایش/حذف)
+            {isLockedFiscalYear ? (
+              <span className="text-[10px] text-amber-800 bg-amber-50 border border-amber-200 px-2 py-1 rounded-md font-bold inline-flex items-center gap-1">
+                <Lock size={12} />
+                <span>قفل شده (سال مالی بسته شده)</span>
               </span>
+            ) : (
+              !canEdit &&
+              !canDelete && (
+                <span className="text-[10px] text-amber-700 bg-amber-50 px-2 py-1 rounded-md font-bold">
+                  ⚠️ فقط مشاهده (عدم داشتن دسترسی ویرایش/حذف)
+                </span>
+              )
             )}
           </div>
 
           <div className="flex items-center gap-2">
             {!isEditing && !showConfirmDelete && (
               <>
-                {canDelete && (
+                {effectiveCanDelete && (
                   <button
                     type="button"
                     onClick={() => setShowConfirmDelete(true)}
@@ -672,7 +716,7 @@ export default function InvoiceEditDeleteModal({
                   </button>
                 )}
 
-                {canEdit && (
+                {effectiveCanEdit && (
                   <button
                     type="button"
                     onClick={() => setIsEditing(true)}

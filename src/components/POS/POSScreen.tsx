@@ -11,6 +11,8 @@ import {
   getDefaultQuickBeverages,
   normalizeQuickBeveragesForUnit,
   QuickBeverageOption,
+  resolveFiscalYearIdForDate,
+  FiscalYearLockedError,
 } from '../../lib/db';
 import {
   clampSelfServiceGuests,
@@ -20,6 +22,7 @@ import {
 } from '../../lib/accountingEngine';
 import { formatCurrency, getCurrencyLabel, setGlobalCurrencyUnit } from '../../lib/utils';
 import { pushToCentralServer } from '../../lib/networkSync';
+import { useFiscalYear } from '../../lib/useFiscalYear';
 import {
   Search,
   Plus,
@@ -114,9 +117,39 @@ export default function POSScreen({
     return getDefaultQuickBeverages(unit);
   }, [settings?.quickBeverages, settings?.currencyUnit, settings?.selfServicePricePerPerson]);
 
+  const {
+    activeOpenYear,
+    selectedFiscalYear,
+    setSelectedFiscalYearId,
+    isViewingClosedYear,
+    filterBySelectedYear,
+    isDateInClosedYear,
+  } = useFiscalYear();
+  const [checkoutLockError, setCheckoutLockError] = useState<string | null>(null);
+
   const bankAccounts = useLiveQuery(() => db.bankAccounts.toArray()) || [];
   const allOrders = useLiveQuery(() => db.orders.toArray()) || [];
-  const cashClosures = useLiveQuery(() => db.cashClosures.reverse().toArray()) || [];
+  const rawCashClosures = useLiveQuery(() => db.cashClosures.reverse().toArray()) || [];
+
+  const yearOrders = useMemo(
+    () =>
+      filterBySelectedYear(
+        allOrders,
+        (o) => o.createdAt,
+        (o) => o.fiscalYearId
+      ),
+    [allOrders, filterBySelectedYear]
+  );
+
+  const cashClosures = useMemo(
+    () =>
+      filterBySelectedYear(
+        rawCashClosures,
+        (c) => c.closedAt,
+        (c) => c.fiscalYearId
+      ),
+    [rawCashClosures, filterBySelectedYear]
+  );
 
   const activeBanks = useMemo(
     () => bankAccounts.filter((b) => b.isActive !== false),
@@ -188,7 +221,7 @@ export default function POSScreen({
   const todayOrders = useMemo(() => {
     const todayStart = startOfDay(new Date());
     const todayEnd = endOfDay(new Date());
-    return allOrders
+    return yearOrders
       .filter((o) => {
         if (!o || !o.createdAt) return false;
         try {
@@ -200,7 +233,7 @@ export default function POSScreen({
         }
       })
       .sort((a, b) => (b.invoiceNumber || 0) - (a.invoiceNumber || 0));
-  }, [allOrders]);
+  }, [yearOrders]);
 
   const todaySalesTotal = useMemo(() => {
     return todayOrders.reduce((sum, o) => {
@@ -347,13 +380,13 @@ export default function POSScreen({
       }
     };
 
-    const todayOrders = allOrders.filter(
+    const todayOrders = yearOrders.filter(
       (o) => o && o.status === 'paid' && isDateInInterval(o.createdAt, todayStart, todayEnd)
     );
-    const weekOrders = allOrders.filter(
+    const weekOrders = yearOrders.filter(
       (o) => o && o.status === 'paid' && isDateInInterval(o.createdAt, weekStart, weekEnd)
     );
-    const monthOrders = allOrders.filter(
+    const monthOrders = yearOrders.filter(
       (o) => o && o.status === 'paid' && isDateInInterval(o.createdAt, monthStart, monthEnd)
     );
 
@@ -365,7 +398,7 @@ export default function POSScreen({
       weekOrders,
       monthOrders,
     };
-  }, [allOrders]);
+  }, [yearOrders]);
 
   const selectedPeriodSummary =
     cashierPeriod === 'today'
@@ -634,9 +667,20 @@ export default function POSScreen({
           activeTab.selfServiceUnitPrice > 0) ||
         activeTab.items.length > 0
       : activeTab.items.length > 0;
+  const effectiveCanCheckout = canCheckout && !isViewingClosedYear;
 
   const handleCheckout = async () => {
     if (!canCheckout) return;
+
+    if (isViewingClosedYear || isDateInClosedYear(new Date())) {
+      setCheckoutLockError(
+        isViewingClosedYear
+          ? `در نمای سال مالی بسته شده «${selectedFiscalYear?.title || ''}» امکان ثبت فاکتور جدید نیست. لطفاً به سال مالی جاری بازگردید.`
+          : 'تاریخ سیستم داخل یک سال مالی بسته شده قرار دارد و صدور فاکتور جدید مجاز نیست.'
+      );
+      setTimeout(() => setCheckoutLockError(null), 5000);
+      return;
+    }
 
     if (settings?.requireCustomerPhone && !activeTab.customerPhone.trim()) {
       return;
@@ -721,9 +765,13 @@ export default function POSScreen({
       const isSelfServiceTicketIncluded =
         activeTab.invoiceMode === 'self_service' && (clampedGuests > 0 || halfGuests > 0);
 
+      const fiscalYearId =
+        activeOpenYear?.id ?? (await resolveFiscalYearIdForDate(new Date()));
+
       const newOrder: Order = {
         invoiceNumber: nextInvoiceNum,
         createdAt: new Date(),
+        fiscalYearId,
         customerPhone: phone,
         customerName:
           name ||
@@ -933,12 +981,26 @@ export default function POSScreen({
         cashAmount: 0,
       });
       setShowCartOnMobile(false);
-    } catch (err) {
+    } catch (err: any) {
       console.error('Error saving order', err);
+      if (err instanceof FiscalYearLockedError) {
+        setCheckoutLockError(err.message);
+        setTimeout(() => setCheckoutLockError(null), 5000);
+      }
     }
   };
 
   const handleCloseCashRegister = async () => {
+    if (isViewingClosedYear || isDateInClosedYear(new Date())) {
+      setCheckoutLockError(
+        `در نمای سال مالی بسته شده «${selectedFiscalYear?.title || ''}» امکان بستن صندوق جدید وجود ندارد.`
+      );
+      setTimeout(() => setCheckoutLockError(null), 5000);
+      return;
+    }
+
+    const fiscalYearId =
+      activeOpenYear?.id ?? (await resolveFiscalYearIdForDate(new Date()));
     const todaySum = cashierStats.todaySummary;
     const actualCash =
       actualCashCounted.trim() !== ''
@@ -948,6 +1010,7 @@ export default function POSScreen({
 
     await db.cashClosures.add({
       closedAt: new Date(),
+      fiscalYearId,
       dateLabel: format(new Date(), 'yyyy/MM/dd HH:mm'),
       cashierName: cashierNameInput.trim() || 'صندوقدار شیفت',
       totalSales: todaySum.totalSales,
@@ -1013,6 +1076,40 @@ export default function POSScreen({
               <X size={14} />
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Closed Fiscal Year Lock Banner in POS */}
+      {isViewingClosedYear && (
+        <div className="bg-amber-50 border-b border-amber-300 text-amber-950 px-3 sm:px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs font-bold shrink-0 z-20">
+          <div className="flex items-center gap-2">
+            <Lock size={15} className="text-amber-700 shrink-0" />
+            <span>
+              صندوق در نمای سال مالی بسته شده «{selectedFiscalYear?.title}» است — صدور فاکتور جدید و تغییر سوابق این سال قفل شده است.
+            </span>
+          </div>
+          {activeOpenYear?.id && (
+            <button
+              type="button"
+              onClick={() => setSelectedFiscalYearId(activeOpenYear.id!)}
+              className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-extrabold cursor-pointer transition shadow-2xs shrink-0"
+            >
+              بازگشت به سال مالی جاری ({activeOpenYear.title})
+            </button>
+          )}
+        </div>
+      )}
+
+      {checkoutLockError && (
+        <div className="bg-rose-600 text-white px-4 py-2 text-xs font-bold flex items-center justify-between gap-2 shrink-0 z-20">
+          <span>{checkoutLockError}</span>
+          <button
+            type="button"
+            onClick={() => setCheckoutLockError(null)}
+            className="p-0.5 hover:bg-white/20 rounded cursor-pointer"
+          >
+            <X size={14} />
+          </button>
         </div>
       )}
 
@@ -2334,16 +2431,18 @@ export default function POSScreen({
             <button
               type="button"
               onClick={handleCheckout}
-              disabled={!canCheckout}
+              disabled={!effectiveCanCheckout}
               className={`w-full py-3 rounded-xl font-bold text-sm flex items-center justify-center gap-2 transition-all shadow-xs text-white disabled:bg-slate-300 disabled:cursor-not-allowed ${
                 activeTab.invoiceMode === 'self_service'
                   ? 'bg-teal-600 hover:bg-teal-700'
                   : 'bg-blue-600 hover:bg-blue-700'
               }`}
             >
-              <CreditCard size={18} />
+              {isViewingClosedYear ? <Lock size={18} /> : <CreditCard size={18} />}
               <span>
-                {activeTab.invoiceMode === 'self_service'
+                {isViewingClosedYear
+                  ? 'ثبت فاکتور قفل شده (سال مالی بسته شده)'
+                  : activeTab.invoiceMode === 'self_service'
                   ? `ثبت و صدور فیش سلف سرویس (${activeTab.selfServiceGuests} نفر)`
                   : 'ثبت فاکتور، سند حسابداری و چاپ فیش'}
               </span>
@@ -2581,10 +2680,15 @@ export default function POSScreen({
                   <button
                     type="button"
                     onClick={handleCloseCashRegister}
-                    className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold text-xs flex items-center gap-2"
+                    disabled={isViewingClosedYear}
+                    className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white rounded-xl font-bold text-xs flex items-center gap-2 cursor-pointer"
                   >
-                    <CheckCircle2 size={16} />
-                    <span>تأیید و ثبت بستن صندوق پایان روز</span>
+                    {isViewingClosedYear ? <Lock size={16} /> : <CheckCircle2 size={16} />}
+                    <span>
+                      {isViewingClosedYear
+                        ? 'قفل شده (سال مالی بسته شده)'
+                        : 'تأیید و ثبت بستن صندوق پایان روز'}
+                    </span>
                   </button>
                 </div>
               </div>

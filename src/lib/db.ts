@@ -11,6 +11,22 @@ import {
   scaleMonetaryAmountForCurrencySwitch,
 } from './accountingEngine';
 import { setGlobalCurrencyUnit } from './utils';
+import {
+  FiscalYear,
+  FiscalYearSummary,
+  FiscalYearLockedError,
+  buildFiscalClosingAndOpeningEntries,
+  findClosedFiscalYearForDate,
+  getDefaultInitialFiscalYearBounds,
+  getJalaliYearBounds,
+  isFiscalYearClosed,
+  parseValidDate,
+  resolveRecordFiscalYear,
+  sortFiscalYearsChronologically,
+} from './fiscalYearEngine';
+
+export type { FiscalYear, FiscalYearSummary };
+export { FiscalYearLockedError };
 
 export interface Category {
   id?: number;
@@ -140,6 +156,7 @@ export interface Order {
   cardAmount?: number;
   personId?: number; // If credit/person linked
   cogsAmount?: number; // Cost of Goods Sold calculated at checkout
+  fiscalYearId?: number;
   updatedAt?: Date;
   _updatedAtMs?: number;
 }
@@ -388,11 +405,21 @@ export interface JournalVoucher {
   voucherNumber: number;
   date: Date;
   description: string;
-  type: 'auto_sale' | 'auto_expense' | 'auto_payment' | 'auto_purchase' | 'auto_cheque' | 'manual';
+  type:
+    | 'auto_sale'
+    | 'auto_expense'
+    | 'auto_payment'
+    | 'auto_purchase'
+    | 'auto_cheque'
+    | 'manual'
+    | 'closing_temp'
+    | 'closing_final'
+    | 'opening';
   referenceId?: number;
   salaryPeriodKey?: string;
   bankId?: number;
   bankName?: string;
+  fiscalYearId?: number;
   lines: JournalLine[];
   totalAmount: number;
 }
@@ -411,6 +438,7 @@ export interface Cheque {
   description: string;
   status: 'pending' | 'cleared' | 'bounced' | 'cancelled';
   clearedAt?: Date;
+  fiscalYearId?: number;
 }
 
 export interface RawMaterial {
@@ -442,6 +470,7 @@ export interface InventoryTransaction {
   paymentMethod?: 'cash' | 'bank' | 'credit' | 'cheque';
   bankName?: string;
   description: string;
+  fiscalYearId?: number;
 }
 
 export interface ProductionRecipeItem {
@@ -495,6 +524,7 @@ export interface KitchenProductionLog {
   totalLaborAndOverheadCost: number;
   totalBatchCost: number;
   notes?: string;
+  fiscalYearId?: number;
 }
 
 export type KitchenProductionBatch = KitchenProductionLog;
@@ -519,6 +549,7 @@ export interface CashClosure {
     txCount: number;
   }>;
   notes?: string;
+  fiscalYearId?: number;
 }
 
 export class POSDatabase extends Dexie {
@@ -538,6 +569,7 @@ export class POSDatabase extends Dexie {
   kitchenProductions!: Table<KitchenProductionLog>;
   cashClosures!: Table<CashClosure>;
   appUsers!: Table<AppUser>;
+  fiscalYears!: Table<FiscalYear>;
 
   constructor() {
     super('Arka_Enterprise_POS_DB_v2');
@@ -605,10 +637,197 @@ export class POSDatabase extends Dexie {
       cashClosures: '++id, closedAt, dateLabel',
       appUsers: '++id, &username, roleLabel, isActive',
     });
+    this.version(9).stores({
+      categories: '++id, name',
+      menuItems: '++id, categoryId, name',
+      orders: '++id, invoiceNumber, createdAt, status, invoiceMode, paymentMethod, bankId, fiscalYearId',
+      settings: '++id',
+      customers: '++id, phone, name, subscriptionCode',
+      accounts: '++id, &code, name, type',
+      bankAccounts: '++id, bankName, isDefaultPos, isActive',
+      persons: '++id, name, role, phone',
+      journalVouchers: '++id, voucherNumber, date, type, fiscalYearId',
+      cheques: '++id, chequeNumber, type, dueDate, status, personId, bankId, fiscalYearId',
+      rawMaterials: '++id, name, unit',
+      inventoryTransactions: '++id, materialId, date, type, fiscalYearId',
+      productionRecipes: '++id, &menuItemId',
+      kitchenProductions: '++id, batchNumber, createdAt, shiftLabel, fiscalYearId',
+      cashClosures: '++id, closedAt, dateLabel, fiscalYearId',
+      appUsers: '++id, &username, roleLabel, isActive',
+      fiscalYears: '++id, &code, startDate, endDate, status',
+    });
   }
 }
 
 export const db = new POSDatabase();
+
+let ensureAccountsPromise: Promise<void> | null = null;
+let ensureFiscalYearPromise: Promise<FiscalYear> | null = null;
+
+/**
+ * Ensures critical system accounts (including 302 Retained Earnings, 303 Income Summary, 399 Opening/Closing Balance) exist.
+ * Guarded by a singleton promise and ConstraintError-safe per-account insert so concurrent mounts never race.
+ */
+export async function ensureFiscalSystemAccounts(): Promise<void> {
+  if (ensureAccountsPromise) return ensureAccountsPromise;
+  ensureAccountsPromise = (async () => {
+    const existing = await db.accounts.toArray();
+    const existingCodes = new Set(existing.map((a) => String(a.code)));
+    const missing = DEFAULT_CHART_OF_ACCOUNTS.filter((a) => !existingCodes.has(a.code));
+    if (missing.length > 0) {
+      for (const a of missing) {
+        try {
+          await db.accounts.add({
+            code: a.code,
+            name: a.name,
+            type: a.type,
+            isSystem: true,
+            description: a.description,
+            _isDefaultSeed: true,
+            _updatedAtMs: 1,
+          } as any);
+        } catch {
+          // Ignore unique code ConstraintError if another concurrent caller inserted it first
+        }
+      }
+    }
+  })().finally(() => {
+    ensureAccountsPromise = null;
+  });
+  return ensureAccountsPromise;
+}
+
+/**
+ * Ensures at least one Active Open Fiscal Year exists.
+ * For existing production databases (which have no fiscalYears rows yet), always anchors strictly
+ * to Fiscal Year 1405 (سال مالی ۱۴۰۵) without fabricating prior years and immune to terminal clock skew.
+ */
+export async function ensureDefaultFiscalYear(): Promise<FiscalYear> {
+  if (ensureFiscalYearPromise) return ensureFiscalYearPromise;
+  ensureFiscalYearPromise = (async () => {
+    let all = await db.fiscalYears.toArray();
+    if (all.length > 0) {
+      // Deduplicate any accidental duplicate codes (keeping closed or oldest real record first)
+      const byCode = new Map<string, FiscalYear>();
+      const duplicateIds: number[] = [];
+      for (const fy of sortFiscalYearsChronologically(all)) {
+        const codeKey = String(fy.code || '').trim();
+        if (!codeKey) continue;
+        const prev = byCode.get(codeKey);
+        if (!prev) {
+          byCode.set(codeKey, fy);
+        } else {
+          const prevClosed = isFiscalYearClosed(prev);
+          const curClosed = isFiscalYearClosed(fy);
+          if (!prevClosed && curClosed) {
+            if (prev.id !== undefined) duplicateIds.push(prev.id);
+            byCode.set(codeKey, fy);
+          } else {
+            if (fy.id !== undefined) duplicateIds.push(fy.id);
+          }
+        }
+      }
+      if (duplicateIds.length > 0) {
+        for (const dupId of duplicateIds) {
+          try {
+            await db.fiscalYears.delete(dupId);
+          } catch {}
+        }
+        all = await db.fiscalYears.toArray();
+      }
+
+      const open = sortFiscalYearsChronologically(all).find((f) => !isFiscalYearClosed(f));
+      if (open) return open;
+
+      // All existing years are closed -> advance cleanly to the next chronological period
+      const ordered = sortFiscalYearsChronologically(all);
+      const last = ordered[ordered.length - 1];
+      const bounds = getJalaliYearBounds(new Date(parseValidDate(last.endDate).getTime() + 86_400_000));
+      try {
+        const newId = (await db.fiscalYears.add({
+          code: bounds.code,
+          title: bounds.title,
+          startDate: bounds.startDate,
+          endDate: bounds.endDate,
+          status: 'open',
+          isClosed: false,
+          previousFiscalYearId: last.id,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+          _updatedAtMs: Date.now(),
+        } as any)) as number;
+        return (await db.fiscalYears.get(newId))!;
+      } catch {
+        const refreshed = await db.fiscalYears.toArray();
+        const found = sortFiscalYearsChronologically(refreshed).find((f) => !isFiscalYearClosed(f));
+        if (found) return found;
+        return refreshed[refreshed.length - 1];
+      }
+    }
+
+    const bounds = getDefaultInitialFiscalYearBounds();
+    const seedCreated = new Date(1);
+    try {
+      const newId = (await db.fiscalYears.add({
+        code: bounds.code,
+        title: bounds.title,
+        startDate: bounds.startDate,
+        endDate: bounds.endDate,
+        status: 'open',
+        isClosed: false,
+        notes: 'سال مالی جاری سیستم (شناسایی خودکار پایگاه داده)',
+        createdAt: seedCreated,
+        updatedAt: seedCreated,
+        _isDefaultSeed: true,
+        _updatedAtMs: 1,
+      } as any)) as number;
+      return (await db.fiscalYears.get(newId))!;
+    } catch {
+      const refreshed = await db.fiscalYears.toArray();
+      const found = refreshed.find((f) => String(f.code) === bounds.code) || refreshed[0];
+      if (found) return found;
+      throw new Error('خطا در ایجاد سال مالی پیش‌فرض ۱۴۰۵');
+    }
+  })().finally(() => {
+    ensureFiscalYearPromise = null;
+  });
+  return ensureFiscalYearPromise;
+}
+
+export async function getActiveOpenFiscalYear(): Promise<FiscalYear> {
+  const all = await db.fiscalYears.toArray();
+  const open = sortFiscalYearsChronologically(all).find((f) => !isFiscalYearClosed(f));
+  if (open) return open;
+  return await ensureDefaultFiscalYear();
+}
+
+export async function resolveFiscalYearIdForDate(
+  targetDate: Date | string,
+  explicitFiscalYearId?: number | null
+): Promise<number | undefined> {
+  const all = await db.fiscalYears.toArray();
+  if (all.length === 0) return undefined;
+  return resolveRecordFiscalYear(targetDate, explicitFiscalYearId, all)?.id;
+}
+
+/**
+ * Throws FiscalYearLockedError if the target date or explicit fiscalYearId falls inside a closed fiscal year.
+ */
+export async function assertFiscalYearEditable(
+  targetDate: Date | string,
+  explicitFiscalYearId?: number | null,
+  actionLabel: string = 'ثبت یا ویرایش اطلاعات'
+): Promise<void> {
+  const all = await db.fiscalYears.toArray();
+  if (all.length === 0) return;
+  const closedFy = findClosedFiscalYearForDate(targetDate, all, explicitFiscalYearId);
+  if (closedFy) {
+    throw new FiscalYearLockedError(
+      `امکان ${actionLabel} در «${closedFy.title}» وجود ندارد زیرا این سال مالی بسته شده و قفل است.`,
+      closedFy
+    );
+  }
+}
 
 /**
  * Helper: Generates next sequential voucher number.
@@ -629,20 +848,30 @@ export async function recordJournalVoucher(params: {
   salaryPeriodKey?: string;
   bankId?: number;
   bankName?: string;
+  fiscalYearId?: number;
+  bypassClosedCheck?: boolean;
   lines: JournalLine[];
 }): Promise<number> {
+  const voucherDate = params.date || new Date();
+  if (!params.bypassClosedCheck) {
+    await assertFiscalYearEditable(voucherDate, params.fiscalYearId, 'ثبت سند حسابداری');
+  }
+  const resolvedFyId =
+    params.fiscalYearId ?? (await resolveFiscalYearIdForDate(voucherDate, params.fiscalYearId));
+
   const voucherNumber = await getNextVoucherNumber();
   const totalAmount = params.lines.reduce((sum, l) => sum + (Number(l.debit) || 0), 0);
 
   const id = await db.journalVouchers.add({
     voucherNumber,
-    date: params.date || new Date(),
+    date: voucherDate,
     description: params.description,
     type: params.type,
     referenceId: params.referenceId,
     salaryPeriodKey: params.salaryPeriodKey,
     bankId: params.bankId,
     bankName: params.bankName,
+    fiscalYearId: resolvedFyId,
     lines: params.lines,
     totalAmount,
   });
@@ -674,6 +903,7 @@ export async function recordJournalVoucher(params: {
 export async function deleteJournalVoucherAndSyncBanks(voucherId: number): Promise<void> {
   const v = await db.journalVouchers.get(voucherId);
   if (!v) return;
+  await assertFiscalYearEditable(v.date, v.fiscalYearId, 'حذف سند حسابداری');
 
   if (v.bankId) {
     const bank = await db.bankAccounts.get(v.bankId);
@@ -710,6 +940,10 @@ export async function updateJournalVoucherAndSyncBanks(
 ): Promise<void> {
   const oldV = await db.journalVouchers.get(voucherId);
   if (!oldV) return;
+  await assertFiscalYearEditable(oldV.date, oldV.fiscalYearId, 'ویرایش سند حسابداری');
+  if (updates.date) {
+    await assertFiscalYearEditable(updates.date, undefined, 'انتقال سند حسابداری به سال مالی بسته شده');
+  }
 
   // 1. Reverse old bank impact
   if (oldV.bankId) {
@@ -732,12 +966,15 @@ export async function updateJournalVoucherAndSyncBanks(
   const totalAmount = updates.lines.reduce((sum, l) => sum + (Number(l.debit) || 0), 0);
   const newBankId = updates.bankId !== undefined ? updates.bankId : oldV.bankId;
   const newBankName = updates.bankName !== undefined ? updates.bankName : oldV.bankName;
+  const newDate = updates.date || oldV.date;
+  const newFyId = updates.date ? await resolveFiscalYearIdForDate(newDate) : oldV.fiscalYearId;
 
   await db.journalVouchers.update(voucherId, {
     description: updates.description !== undefined ? updates.description : oldV.description,
-    date: updates.date || oldV.date,
+    date: newDate,
     bankId: newBankId,
     bankName: newBankName,
+    fiscalYearId: newFyId,
     lines: updates.lines,
     totalAmount,
   });
@@ -891,6 +1128,7 @@ export function calculateStaffSalaryPeriods(
 export async function syncStaffMonthlySalaries(): Promise<number> {
   const allPersons = await db.persons.toArray();
   const allVouchers = await db.journalVouchers.toArray();
+  const allFiscalYears = await db.fiscalYears.toArray();
   let newlyCreatedCount = 0;
 
   for (const person of allPersons) {
@@ -908,9 +1146,11 @@ export async function syncStaffMonthlySalaries(): Promise<number> {
     );
 
     if (person.role !== 'staff' || salary <= 0) {
-      // If salary was disabled or set to 0, remove auto salary vouchers
+      // If salary was disabled or set to 0, ONLY remove auto salary vouchers in open fiscal years
       for (const ev of existingPersonSalaryVouchers) {
-        if (ev.id) await db.journalVouchers.delete(ev.id);
+        if (ev.id && !findClosedFiscalYearForDate(ev.date, allFiscalYears, ev.fiscalYearId)) {
+          await db.journalVouchers.delete(ev.id);
+        }
       }
       continue;
     }
@@ -930,6 +1170,11 @@ export async function syncStaffMonthlySalaries(): Promise<number> {
           v.salaryPeriodKey === periodKey ||
           v.description.includes(`(دوره ${period.periodNumber})`)
       );
+
+      // Never create, modify, or overwrite salary vouchers whose period falls inside a closed fiscal year
+      if (findClosedFiscalYearForDate(period.periodStart, allFiscalYears, existing?.fiscalYearId)) {
+        continue;
+      }
 
       const desc = `شناسایی خودکار طلب حقوق ماهیانه (دوره ${period.periodNumber}) - ${person.name}`;
       const lines: JournalLine[] = [
@@ -962,7 +1207,6 @@ export async function syncStaffMonthlySalaries(): Promise<number> {
         });
         newlyCreatedCount++;
       } else if (existing.id && (existing.totalAmount !== salary || existing.salaryPeriodKey !== periodKey)) {
-        // Update if salary amount or person name changed
         await db.journalVouchers.update(existing.id, {
           description: desc,
           date: period.periodStart,
@@ -973,10 +1217,15 @@ export async function syncStaffMonthlySalaries(): Promise<number> {
       }
     }
 
-    // Delete any excess periods if employmentStartDate was moved forward
+    // Delete any excess periods if employmentStartDate was moved forward (open years only)
     for (const ev of existingPersonSalaryVouchers) {
       const evKey = ev.salaryPeriodKey;
-      if (ev.id && evKey && !validKeys.has(evKey)) {
+      if (
+        ev.id &&
+        evKey &&
+        !validKeys.has(evKey) &&
+        !findClosedFiscalYearForDate(ev.date, allFiscalYears, ev.fiscalYearId)
+      ) {
         await db.journalVouchers.delete(ev.id);
       }
     }
@@ -1030,6 +1279,10 @@ export async function computeMenuItemLiveCost(menuItemId: number): Promise<numbe
  * and returns the total COGS (بهای تمام شده) for the order.
  */
 export async function processOrderInventoryAndCOGS(order: Order): Promise<number> {
+  await assertFiscalYearEditable(order.createdAt || new Date(), order.fiscalYearId, 'کسر انبار فاکتور');
+  const resolvedFyId =
+    order.fiscalYearId ?? (await resolveFiscalYearIdForDate(order.createdAt || new Date()));
+
   let totalOrderCOGS = 0;
   const materials = await db.rawMaterials.toArray();
   const matMap = new Map<number, RawMaterial>();
@@ -1063,13 +1316,14 @@ export async function processOrderInventoryAndCOGS(order: Order): Promise<number
         materialId: drinkMat.id,
         materialName: drinkMat.name,
         unit: drinkMat.unit,
-        date: new Date(),
+        date: order.createdAt || new Date(),
         type: 'out_sale_bom',
         quantity: qtyUsed,
         unitPrice: safeAvgCost,
         totalPrice: costUsed,
         balanceQtyAfter: newQty,
         balanceValueAfter: newVal,
+        fiscalYearId: resolvedFyId,
         description: `مصرف اتوماتیک فیش سلف سرویس #${order.invoiceNumber} (${qtyUsed} نفر)`,
       });
     } else {
@@ -1125,13 +1379,14 @@ export async function processOrderInventoryAndCOGS(order: Order): Promise<number
           materialId: mat.id,
           materialName: mat.name,
           unit: mat.unit,
-          date: new Date(),
+          date: order.createdAt || new Date(),
           type: 'out_sale_bom',
           quantity: totalConsumed,
           unitPrice: mat.avgCost,
           totalPrice: lineCost,
           balanceQtyAfter: newQty,
           balanceValueAfter: newVal,
+          fiscalYearId: resolvedFyId,
           description: `مصرف فرمول تولید (${item.name} × ${item.quantity}) - فاکتور #${order.invoiceNumber}`,
         });
       }
@@ -1208,13 +1463,14 @@ export async function processOrderInventoryAndCOGS(order: Order): Promise<number
           materialId: matchedMat.id,
           materialName: matchedMat.name,
           unit: matchedMat.unit || 'عدد',
-          date: new Date(),
+          date: order.createdAt || new Date(),
           type: 'out_sale_bom',
           quantity: qtyConsumed,
           unitPrice: safeMatAvgCost,
           totalPrice: lineCost,
           balanceQtyAfter: newQty,
           balanceValueAfter: newVal,
+          fiscalYearId: resolvedFyId,
           description: `کاهش مستقیم انبار بابت فروش نوشیدنی (${item.name} × ${item.quantity}) - فاکتور #${order.invoiceNumber}`,
         });
       }
@@ -1253,9 +1509,12 @@ export async function recordKitchenProductionBatch(params: {
   totalLaborAndOverheadCost: number;
   totalBatchCost: number;
 }): Promise<number> {
+  const now = new Date();
+  await assertFiscalYearEditable(now, undefined, 'ثبت پارت تولید آشپزخانه');
+  const resolvedFyId = await resolveFiscalYearIdForDate(now);
+
   const lastBatch = await db.kitchenProductions.orderBy('batchNumber').last();
   const batchNumber = (lastBatch?.batchNumber || 100) + 1;
-  const now = new Date();
 
   const id = (await db.kitchenProductions.add({
     batchNumber,
@@ -1269,6 +1528,7 @@ export async function recordKitchenProductionBatch(params: {
     totalLaborAndOverheadCost: params.totalLaborAndOverheadCost,
     totalBatchCost: params.totalBatchCost,
     notes: params.notes,
+    fiscalYearId: resolvedFyId,
   })) as number;
 
   // Deduct raw materials from warehouse & record Kardex rows
@@ -1295,6 +1555,7 @@ export async function recordKitchenProductionBatch(params: {
       totalPrice: mc.totalMaterialCost,
       balanceQtyAfter: newQty,
       balanceValueAfter: newVal,
+      fiscalYearId: resolvedFyId,
       description: `مصرف تولید آشپزخانه و سلف (پارت #${batchNumber} - ${params.shiftLabel})`,
     });
   }
@@ -1309,6 +1570,7 @@ export async function recordKitchenProductionBatch(params: {
       description: `سند مصرف مواد اولیه تولید آشپزخانه پارت #${batchNumber} (${params.shiftLabel}): ${itemsSummary}`,
       type: 'auto_sale',
       referenceId: batchNumber,
+      fiscalYearId: resolvedFyId,
       lines: [
         {
           accountCode: '501',
@@ -1338,6 +1600,7 @@ export async function recordKitchenProductionBatch(params: {
 export async function deleteKitchenProductionBatch(batchId: number): Promise<void> {
   const batch = await db.kitchenProductions.get(batchId);
   if (!batch) return;
+  await assertFiscalYearEditable(batch.createdAt, batch.fiscalYearId, 'حذف پارت تولید آشپزخانه');
 
   const now = new Date();
 
@@ -1414,6 +1677,7 @@ export async function updateKitchenProductionBatch(
 ): Promise<void> {
   const existingBatch = await db.kitchenProductions.get(batchId);
   if (!existingBatch) return;
+  await assertFiscalYearEditable(existingBatch.createdAt, existingBatch.fiscalYearId, 'ویرایش پارت تولید آشپزخانه');
 
   const batchNumber = existingBatch.batchNumber;
   const batchDate = existingBatch.createdAt ? new Date(existingBatch.createdAt) : new Date();
@@ -1708,21 +1972,11 @@ async function runInitializeDefaultDatabase(): Promise<void> {
     }
   }
 
-  // 2. Chart of Accounts (always required for double-entry accounting engine)
-  const accountsCount = await db.accounts.count();
-  if (accountsCount === 0) {
-    await db.accounts.bulkAdd(
-      DEFAULT_CHART_OF_ACCOUNTS.map((a) => ({
-        code: a.code,
-        name: a.name,
-        type: a.type,
-        isSystem: true,
-        description: a.description,
-        _isDefaultSeed: true,
-        _updatedAtMs: 1,
-      })) as any
-    );
-  }
+  // 2. Chart of Accounts (always required for double-entry accounting engine, including fiscal closing accounts)
+  await ensureFiscalSystemAccounts();
+
+  // 2b. Ensure at least one open Fiscal Year exists (current Jalali year)
+  await ensureDefaultFiscalYear();
 
   // 3. Purge any unauthorized legacy demo/sample bank accounts that may have been seeded previously
   try {
@@ -1869,6 +2123,7 @@ export async function resetDatabaseToRaw(): Promise<void> {
       db.cashClosures,
       db.settings,
       db.appUsers,
+      db.fiscalYears,
     ],
     async () => {
       await db.categories.clear();
@@ -1886,6 +2141,7 @@ export async function resetDatabaseToRaw(): Promise<void> {
       await db.cashClosures.clear();
       await db.accounts.clear();
       await db.appUsers.clear();
+      await db.fiscalYears.clear();
 
       await db.accounts.bulkAdd(
         DEFAULT_CHART_OF_ACCOUNTS.map((a) => ({
@@ -1896,6 +2152,19 @@ export async function resetDatabaseToRaw(): Promise<void> {
           description: a.description,
         }))
       );
+
+      const rawBounds = getJalaliYearBounds(new Date());
+      const bounds = Number(rawBounds.code) < 1405 ? getDefaultInitialFiscalYearBounds() : rawBounds;
+      await db.fiscalYears.add({
+        code: bounds.code,
+        title: bounds.title,
+        startDate: bounds.startDate,
+        endDate: bounds.endDate,
+        status: 'open',
+        isClosed: false,
+        createdAt: new Date(),
+        _updatedAtMs: Date.now(),
+      } as any);
 
       await db.settings.clear();
       await db.settings.add({
@@ -2248,5 +2517,203 @@ export async function convertDatabaseCurrencyUnit(
 
   return { converted: true, fromUnit, toUnit: targetUnit };
 }
+
+/**
+ * Atomically closes an open Fiscal Year:
+ * 1) Verifies trial balance & double-entry integrity.
+ * 2) Generates `closing_temp` (closes 4xx/5xx/6xx -> 303 -> 302 Retained Earnings).
+ * 3) Generates `closing_final` (closes all permanent 1xx/2xx/3xx balances to 0, preserving per-person & per-bank sub-ledgers).
+ * 4) Creates the new Active Open Fiscal Year & posts `opening` (سند افتتاحیه) carrying forward exact permanent balances.
+ * 5) Permanently locks the closed Fiscal Year against future edits/deletes/additions.
+ */
+export async function closeFiscalYearAndOpenNext(params: {
+  fiscalYearId: number;
+  cutoffDate: Date | string;
+  nextFiscalYear?: { code: string; title: string; startDate: Date | string; endDate: Date | string };
+  notes?: string;
+}): Promise<{
+  closedYear: FiscalYear;
+  openedYear: FiscalYear;
+  closingTempVoucherNumber?: number;
+  closingFinalVoucherNumber?: number;
+  openingVoucherNumber?: number;
+}> {
+  await ensureFiscalSystemAccounts();
+
+  return await db.transaction(
+    'rw',
+    [
+      db.fiscalYears,
+      db.accounts,
+      db.journalVouchers,
+      db.bankAccounts,
+      db.persons,
+      db.cheques,
+    ],
+    async () => {
+      const allFiscalYears = await db.fiscalYears.toArray();
+      const targetFy = allFiscalYears.find((f) => f.id === params.fiscalYearId);
+      if (!targetFy || !targetFy.id) {
+        throw new Error('سال مالی انتخاب شده یافت نشد.');
+      }
+      if (isFiscalYearClosed(targetFy)) {
+        throw new FiscalYearLockedError(`«${targetFy.title}» قبلاً بسته شده است.`, targetFy);
+      }
+
+      const cutoff = parseValidDate(params.cutoffDate, parseValidDate(targetFy.endDate));
+      const fyStart = parseValidDate(targetFy.startDate);
+      if (cutoff.getTime() < fyStart.getTime()) {
+        throw new Error('تاریخ پایان (بستن حساب‌ها) نمی‌تواند قبل از تاریخ شروع سال مالی باشد.');
+      }
+
+      const [accounts, vouchers, banks, persons, cheques] = await Promise.all([
+        db.accounts.toArray(),
+        db.journalVouchers.toArray(),
+        db.bankAccounts.toArray(),
+        db.persons.toArray(),
+        db.cheques.toArray(),
+      ]);
+
+      const generated = buildFiscalClosingAndOpeningEntries({
+        fiscalYear: targetFy,
+        fiscalYears: allFiscalYears,
+        cutoffDate: cutoff,
+        nextFiscalYear: params.nextFiscalYear,
+        accounts,
+        vouchers,
+        banks,
+        persons,
+        cheques,
+      });
+
+      if (generated.audit.unbalancedVouchers.length > 0) {
+        const firstUnbal = generated.audit.unbalancedVouchers[0];
+        throw new Error(
+          `سند حسابداری شماره #${firstUnbal.voucherNumber} تراز نیست (${firstUnbal.difference} اختلاف). لطفاً ابتدا اسناد ناتراز را اصلاح کنید.`
+        );
+      }
+      if (!generated.audit.isBalanceSheetMatched) {
+        throw new Error(
+          `ترازنامه قبل از بستن سال با اختلاف ${generated.audit.balanceSheetDiff} تراز نیست.`
+        );
+      }
+
+      const now = new Date();
+      const nowMs = Date.now();
+      const lastV = await db.journalVouchers.orderBy('voucherNumber').last();
+      let nextVNum = (lastV?.voucherNumber || 100) + 1;
+
+      let closingTempVoucherNumber: number | undefined;
+      let closingFinalVoucherNumber: number | undefined;
+      let openingVoucherNumber: number | undefined;
+
+      // 1. Insert temporary closing voucher inside closing year
+      if (generated.closingTempVoucher) {
+        closingTempVoucherNumber = nextVNum++;
+        await db.journalVouchers.add({
+          voucherNumber: closingTempVoucherNumber,
+          date: generated.closingTempVoucher.date,
+          description: generated.closingTempVoucher.description,
+          type: 'closing_temp',
+          fiscalYearId: targetFy.id,
+          lines: generated.closingTempVoucher.lines,
+          totalAmount: generated.closingTempVoucher.totalAmount,
+          _updatedAtMs: nowMs,
+        } as any);
+      }
+
+      // 2. Insert permanent closing voucher (سند اختتامیه) inside closing year
+      if (generated.closingFinalVoucher) {
+        closingFinalVoucherNumber = nextVNum++;
+        await db.journalVouchers.add({
+          voucherNumber: closingFinalVoucherNumber,
+          date: generated.closingFinalVoucher.date,
+          description: generated.closingFinalVoucher.description,
+          type: 'closing_final',
+          fiscalYearId: targetFy.id,
+          lines: generated.closingFinalVoucher.lines,
+          totalAmount: generated.closingFinalVoucher.totalAmount,
+          _updatedAtMs: nowMs + 10,
+        } as any);
+      }
+
+      // 3. Create next open Fiscal Year
+      const nextId = (await db.fiscalYears.add({
+        code: generated.nextFiscalYearDraft.code,
+        title: generated.nextFiscalYearDraft.title,
+        startDate: generated.nextFiscalYearDraft.startDate,
+        endDate: generated.nextFiscalYearDraft.endDate,
+        status: 'open',
+        isClosed: false,
+        previousFiscalYearId: targetFy.id,
+        createdAt: now,
+        updatedAt: now,
+        _updatedAtMs: nowMs + 20,
+      } as any)) as number;
+
+      // 4. Insert opening voucher (سند افتتاحیه) in new Fiscal Year
+      if (generated.openingVoucher) {
+        openingVoucherNumber = nextVNum++;
+        await db.journalVouchers.add({
+          voucherNumber: openingVoucherNumber,
+          date: generated.openingVoucher.date,
+          description: generated.openingVoucher.description,
+          type: 'opening',
+          fiscalYearId: nextId,
+          lines: generated.openingVoucher.lines,
+          totalAmount: generated.openingVoucher.totalAmount,
+          _updatedAtMs: nowMs + 30,
+        } as any);
+      }
+
+      // Update new fiscal year with openingVoucherNumber
+      await db.fiscalYears.update(nextId, {
+        openingVoucherNumber,
+        _updatedAtMs: nowMs + 40,
+      } as any);
+
+      // 5. Lock closed Fiscal Year permanently
+      const closingSummary: FiscalYearSummary = {
+        totalRevenue: generated.audit.pnl.netSales,
+        totalCogs: generated.audit.pnl.totalCOGS,
+        totalExpenses: generated.audit.pnl.totalOperatingExpenses,
+        netProfit: generated.audit.pnl.netProfit,
+        totalAssets: generated.audit.totalAssets,
+        totalLiabilities: generated.audit.totalLiabilities,
+        totalEquityBeforeClose: generated.audit.totalEquityBeforeClose,
+        totalEquityAfterClose: generated.audit.totalEquityAfterClose,
+        retainedEarningsTransfer: generated.audit.pnl.netProfit,
+        isBalanced: generated.audit.isBalanceSheetMatched,
+      };
+
+      await db.fiscalYears.update(targetFy.id, {
+        endDate: generated.audit.cutoffDate,
+        status: 'closed',
+        isClosed: true,
+        closedAt: now,
+        closingCutoffDate: generated.audit.cutoffDate,
+        closingTempVoucherNumber,
+        closingFinalVoucherNumber,
+        openingVoucherNumber,
+        nextFiscalYearId: nextId,
+        closingSummary,
+        notes: params.notes?.trim() || targetFy.notes,
+        updatedAt: now,
+        _updatedAtMs: nowMs + 50,
+      } as any);
+
+      const closedYear = (await db.fiscalYears.get(targetFy.id))!;
+      const openedYear = (await db.fiscalYears.get(nextId))!;
+      return {
+        closedYear,
+        openedYear,
+        closingTempVoucherNumber,
+        closingFinalVoucherNumber,
+        openingVoucherNumber,
+      };
+    }
+  );
+}
+
 
 

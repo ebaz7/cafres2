@@ -257,7 +257,7 @@ export function getRecordTimestampMs(item: any): number {
   if (item._updatedAtMs && Number.isFinite(Number(item._updatedAtMs))) {
     return Number(item._updatedAtMs);
   }
-  const dateFields = ['updatedAt', 'createdAt', 'closedAt', 'date', 'issueDate', 'dueDate', 'employmentStartDate'];
+  const dateFields = ['updatedAt', 'createdAt', 'closedAt', 'date', 'issueDate', 'dueDate', 'employmentStartDate', 'startDate', 'endDate', 'closingCutoffDate'];
   for (const field of dateFields) {
     if (item[field]) {
       const t = item[field] instanceof Date ? item[field].getTime() : new Date(item[field]).getTime();
@@ -314,6 +314,8 @@ export function getRecordCanonicalKey(tableName: string, item: any, fallbackPrim
     case 'appUsers':
       return String(item.username || effId || '');
     case 'accounts':
+      return String(item.code || effId || '');
+    case 'fiscalYears':
       return String(item.code || effId || '');
     default:
       return String(effId ?? item.code ?? item.name ?? '');
@@ -959,7 +961,7 @@ export async function mergeServerDataIntoDexie(
   const parseDatesInItem = (item: any): any => {
     if (!item || typeof item !== 'object') return item;
     const copy = { ...item };
-    const dateFields = ['createdAt', 'updatedAt', 'date', 'closedAt', 'issueDate', 'dueDate', 'employmentStartDate'];
+    const dateFields = ['createdAt', 'updatedAt', 'date', 'closedAt', 'issueDate', 'dueDate', 'employmentStartDate', 'startDate', 'endDate', 'closingCutoffDate'];
     for (const f of dateFields) {
       if (copy[f] && typeof copy[f] === 'string') {
         const d = new Date(copy[f]);
@@ -1029,8 +1031,8 @@ export async function mergeServerDataIntoDexie(
           (hasPendingPush && dirtyTables.has(tableName));
 
         if (!isLocallyDirty && (previouslySyncedSet.has(k) || !isStartup)) {
-          // Record was previously synced with the server (or removed on another client) -> delete locally (except system accounts)
-          if (tableName !== 'accounts' && lItem.id !== undefined) {
+          // Record was previously synced with the server (or removed on another client) -> delete locally (except system accounts and fiscalYears)
+          if (tableName !== 'accounts' && tableName !== 'fiscalYears' && lItem.id !== undefined) {
             try {
               await table.delete(lItem.id);
             } catch {}
@@ -1174,6 +1176,10 @@ export async function mergeServerDataIntoDexie(
   await syncTableChronologically('accounts', serverData.accounts, (sAcc, localAll) =>
     localAll.find((la) => sAcc.code && String(la.code) === String(sAcc.code)) ||
     localAll.find((la) => !sAcc.code && sAcc.id && la.id === sAcc.id)
+  );
+  await syncTableChronologically('fiscalYears', serverData.fiscalYears, (sFy, localAll) =>
+    localAll.find((lf) => sFy.code && String(lf.code) === String(sFy.code)) ||
+    localAll.find((lf) => sFy.id && lf.id === sFy.id)
   );
   await syncTableChronologically('appUsers', serverData.appUsers, (sUser, localAll) =>
     localAll.find(
@@ -1454,6 +1460,7 @@ export async function pushToCentralServer(isInitialSeed: boolean = false): Promi
         'productionRecipes',
         'kitchenProductions',
         'cashClosures',
+        'fiscalYears',
         'appUsers',
       ];
       let totalMeaningful = 0;

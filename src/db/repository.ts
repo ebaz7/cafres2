@@ -9,6 +9,7 @@ import {
   cheques,
   customers,
   dbMeta,
+  fiscalYears,
   inventoryTransactions,
   journalVouchers,
   kitchenProductions,
@@ -20,7 +21,7 @@ import {
   settings,
   syncTombstones,
 } from './schema.ts';
-import { repairExcessZeroInflationOnDataObject } from '../lib/accountingEngine.ts';
+import { DEFAULT_CHART_OF_ACCOUNTS, repairExcessZeroInflationOnDataObject } from '../lib/accountingEngine.ts';
 
 const META_KEY = 'primary';
 
@@ -104,8 +105,106 @@ function getCanonicalKey(tableName: string, item: any): string {
       return String(item.code || item.id || '').trim();
     case 'productionRecipes':
       return String(item.menuItemId ?? item.id ?? '');
+    case 'fiscalYears':
+      return String(item.code || item.id || '');
     default:
       return String(item.id ?? item.name ?? '');
+  }
+}
+
+export async function ensurePostgresFiscalSchema(): Promise<void> {
+  try {
+    await db.execute(
+      sql.raw(`
+        CREATE TABLE IF NOT EXISTS "fiscal_years" (
+          "id" serial PRIMARY KEY,
+          "code" text NOT NULL,
+          "title" text NOT NULL,
+          "start_date" timestamp NOT NULL,
+          "end_date" timestamp NOT NULL,
+          "status" text NOT NULL DEFAULT 'open',
+          "is_closed" boolean NOT NULL DEFAULT false,
+          "closed_at" timestamp,
+          "closing_cutoff_date" timestamp,
+          "closed_by_name" text,
+          "closing_temp_voucher_id" integer,
+          "closing_temp_voucher_number" integer,
+          "closing_final_voucher_id" integer,
+          "closing_final_voucher_number" integer,
+          "opening_voucher_id" integer,
+          "opening_voucher_number" integer,
+          "next_fiscal_year_id" integer,
+          "previous_fiscal_year_id" integer,
+          "closing_summary" jsonb,
+          "notes" text,
+          "created_at" timestamp NOT NULL DEFAULT now(),
+          "updated_at" timestamp DEFAULT now(),
+          "updated_at_ms" bigint NOT NULL DEFAULT 1
+        );
+      `)
+    );
+    const tables = [
+      'orders',
+      'journal_vouchers',
+      'cheques',
+      'inventory_transactions',
+      'kitchen_productions',
+      'cash_closures',
+    ];
+    for (const tbl of tables) {
+      await db.execute(
+        sql.raw(`ALTER TABLE "${tbl}" ADD COLUMN IF NOT EXISTS "fiscal_year_id" integer;`)
+      );
+    }
+    await ensureDefaultFiscalYearAndAccountsInPg(db);
+  } catch (error) {
+    console.warn('ensurePostgresFiscalSchema warning:', error);
+  }
+}
+
+/**
+ * Non-destructively identifies an existing production database (which has no fiscal_years rows yet)
+ * as the single open Fiscal Year 1405 (سال مالی ۱۴۰۵) and ensures closing system accounts (302, 303, 399) exist.
+ * Never alters, deletes, or overwrites any existing business data or customized chart of accounts.
+ */
+export async function ensureDefaultFiscalYearAndAccountsInPg(
+  executor: typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0] = db
+): Promise<void> {
+  const existingFys = await executor.select().from(fiscalYears);
+  if (existingFys.length === 0) {
+    // 1405/01/01 00:00:00 IRST (+03:30) = 2026-03-20T20:30:00.000Z
+    // 1405/12/29 23:59:59.999 IRST (+03:30) = 2027-03-20T20:29:59.999Z
+    await executor.insert(fiscalYears).values({
+      code: '1405',
+      title: 'سال مالی ۱۴۰۵',
+      startDate: new Date('2026-03-20T20:30:00.000Z'),
+      endDate: new Date('2027-03-20T20:29:59.999Z'),
+      status: 'open',
+      isClosed: false,
+      notes: 'سال مالی جاری سیستم (شناسایی خودکار پایگاه داده)',
+      createdAt: new Date(1),
+      updatedAt: new Date(1),
+      updatedAtMs: 1,
+    });
+  }
+
+  // Ensure critical fiscal closing system accounts exist without touching customized accounts
+  const criticalClosingCodes = new Set(['302', '303', '399']);
+  for (const acc of DEFAULT_CHART_OF_ACCOUNTS) {
+    if (!criticalClosingCodes.has(acc.code)) continue;
+    await executor
+      .insert(accounts)
+      .values({
+        code: acc.code,
+        name: acc.name,
+        type: acc.type,
+        isSystem: true,
+        description: acc.description || null,
+        isDefaultSeed: true,
+        updatedAt: new Date(1),
+        updatedAtMs: 1,
+      })
+      .onConflictDoNothing({ target: accounts.code });
   }
 }
 
@@ -158,6 +257,7 @@ export async function exportFullDatabaseFromPg() {
       recipesRows,
       kitchenRows,
       closuresRows,
+      fiscalYearRows,
       tombstoneRows,
     ] = await Promise.all([
       getDbMeta(),
@@ -177,6 +277,7 @@ export async function exportFullDatabaseFromPg() {
       db.select().from(productionRecipes).orderBy(asc(productionRecipes.id)),
       db.select().from(kitchenProductions).orderBy(asc(kitchenProductions.id)),
       db.select().from(cashClosures).orderBy(asc(cashClosures.id)),
+      db.select().from(fiscalYears).orderBy(asc(fiscalYears.startDate)),
       db.select().from(syncTombstones),
     ]);
 
@@ -238,6 +339,7 @@ export async function exportFullDatabaseFromPg() {
         cardAmount: o.cardAmount ?? undefined,
         personId: o.personId ?? undefined,
         cogsAmount: o.cogsAmount ?? undefined,
+        fiscalYearId: o.fiscalYearId ?? undefined,
         updatedAt: o.updatedAt,
         _updatedAtMs: o.updatedAtMs,
       })),
@@ -353,6 +455,7 @@ export async function exportFullDatabaseFromPg() {
         bankName: v.bankName ?? undefined,
         lines: v.lines || [],
         totalAmount: v.totalAmount,
+        fiscalYearId: v.fiscalYearId ?? undefined,
         updatedAt: v.updatedAt,
         _updatedAtMs: v.updatedAtMs,
       })),
@@ -370,6 +473,7 @@ export async function exportFullDatabaseFromPg() {
         description: ch.description,
         status: ch.status,
         clearedAt: ch.clearedAt ?? undefined,
+        fiscalYearId: ch.fiscalYearId ?? undefined,
         updatedAt: ch.updatedAt,
         _updatedAtMs: ch.updatedAtMs,
       })),
@@ -402,6 +506,7 @@ export async function exportFullDatabaseFromPg() {
         paymentMethod: tx.paymentMethod ?? undefined,
         bankName: tx.bankName ?? undefined,
         description: tx.description,
+        fiscalYearId: tx.fiscalYearId ?? undefined,
         updatedAt: tx.updatedAt,
         _updatedAtMs: tx.updatedAtMs,
       })),
@@ -430,6 +535,7 @@ export async function exportFullDatabaseFromPg() {
         totalLaborAndOverheadCost: kp.totalLaborAndOverheadCost,
         totalBatchCost: kp.totalBatchCost,
         notes: kp.notes ?? undefined,
+        fiscalYearId: kp.fiscalYearId ?? undefined,
         updatedAt: kp.updatedAt,
         _updatedAtMs: kp.updatedAtMs,
       })),
@@ -448,8 +554,35 @@ export async function exportFullDatabaseFromPg() {
         totalCredit: cc.totalCredit,
         bankBreakdown: cc.bankBreakdown || [],
         notes: cc.notes ?? undefined,
+        fiscalYearId: cc.fiscalYearId ?? undefined,
         updatedAt: cc.updatedAt,
         _updatedAtMs: cc.updatedAtMs,
+      })),
+      fiscalYears: fiscalYearRows.map((fy) => ({
+        id: fy.id,
+        code: fy.code,
+        title: fy.title,
+        startDate: fy.startDate,
+        endDate: fy.endDate,
+        status: fy.status as 'open' | 'closed',
+        isClosed: fy.isClosed,
+        closedAt: fy.closedAt ?? undefined,
+        closingCutoffDate: fy.closingCutoffDate ?? undefined,
+        closedByName: fy.closedByName ?? undefined,
+        closingTempVoucherId: fy.closingTempVoucherId ?? undefined,
+        closingTempVoucherNumber: fy.closingTempVoucherNumber ?? undefined,
+        closingFinalVoucherId: fy.closingFinalVoucherId ?? undefined,
+        closingFinalVoucherNumber: fy.closingFinalVoucherNumber ?? undefined,
+        openingVoucherId: fy.openingVoucherId ?? undefined,
+        openingVoucherNumber: fy.openingVoucherNumber ?? undefined,
+        nextFiscalYearId: fy.nextFiscalYearId ?? undefined,
+        previousFiscalYearId: fy.previousFiscalYearId ?? undefined,
+        closingSummary: fy.closingSummary ?? undefined,
+        notes: fy.notes ?? undefined,
+        createdAt: fy.createdAt,
+        updatedAt: fy.updatedAt,
+        _isDefaultSeed: !fy.isClosed && fy.status !== 'closed' && fy.updatedAtMs <= 1,
+        _updatedAtMs: fy.updatedAtMs,
       })),
       appUsers: appUsersRows.map((u) => ({
         id: u.id,
@@ -497,6 +630,26 @@ async function applySnapshotUpsertInTx(
   const data = JSON.parse(JSON.stringify(rawData || {}));
   repairExcessZeroInflationOnDataObject(data, undefined, Date.now());
 
+  const existingFysBeforeTx = await tx.select().from(fiscalYears);
+  const alreadyClosedFys = options.applyTombstones
+    ? existingFysBeforeTx.filter((fy) => fy.isClosed || fy.status === 'closed')
+    : [];
+
+  const isTargetInClosedFy = (dateVal: any, fyId?: number | null): boolean => {
+    if (alreadyClosedFys.length === 0) return false;
+    if (fyId !== undefined && fyId !== null) {
+      if (alreadyClosedFys.some((f) => f.id === Number(fyId))) return true;
+    }
+    const d = toDateOrNull(dateVal);
+    if (!d) return false;
+    const ms = d.getTime();
+    return alreadyClosedFys.some((f) => {
+      const startMs = new Date(f.startDate).getTime();
+      const endMs = new Date(f.closingCutoffDate || f.endDate).getTime();
+      return ms >= startMs && ms <= endMs;
+    });
+  };
+
   // 1. Sync tombstones & delete explicitly deleted records
   if (options.applyTombstones) {
     const delMap: Record<string, Record<string, number>> = {
@@ -517,7 +670,7 @@ async function applySnapshotUpsertInTx(
       }
     }
 
-    // Apply order & voucher deletions if tombstoned
+    // Apply order & voucher deletions if tombstoned (NEVER delete records in closed fiscal years)
     const allTombstones = await tx.select().from(syncTombstones);
     const delOrderNums = new Set<number>();
     const delVoucherNums = new Set<number>();
@@ -530,10 +683,17 @@ async function applySnapshotUpsertInTx(
     }
     if (delOrderNums.size > 0) {
       const existingOrders = await tx
-        .select({ id: orders.id, invoiceNumber: orders.invoiceNumber, updatedAtMs: orders.updatedAtMs })
+        .select({
+          id: orders.id,
+          invoiceNumber: orders.invoiceNumber,
+          createdAt: orders.createdAt,
+          fiscalYearId: orders.fiscalYearId,
+          updatedAtMs: orders.updatedAtMs,
+        })
         .from(orders)
         .where(inArray(orders.invoiceNumber, Array.from(delOrderNums)));
       for (const eo of existingOrders) {
+        if (isTargetInClosedFy(eo.createdAt, eo.fiscalYearId)) continue;
         const tb = allTombstones.find(
           (t) => t.tableName === 'orders' && t.recordKey === String(eo.invoiceNumber)
         );
@@ -544,16 +704,84 @@ async function applySnapshotUpsertInTx(
     }
     if (delVoucherNums.size > 0) {
       const existingVouchers = await tx
-        .select({ id: journalVouchers.id, voucherNumber: journalVouchers.voucherNumber, updatedAtMs: journalVouchers.updatedAtMs })
+        .select({
+          id: journalVouchers.id,
+          voucherNumber: journalVouchers.voucherNumber,
+          date: journalVouchers.date,
+          fiscalYearId: journalVouchers.fiscalYearId,
+          updatedAtMs: journalVouchers.updatedAtMs,
+        })
         .from(journalVouchers)
         .where(inArray(journalVouchers.voucherNumber, Array.from(delVoucherNums)));
       for (const ev of existingVouchers) {
+        if (isTargetInClosedFy(ev.date, ev.fiscalYearId)) continue;
         const tb = allTombstones.find(
           (t) => t.tableName === 'journalVouchers' && t.recordKey === String(ev.voucherNumber)
         );
         if (tb && tb.deletedAtMs >= ev.updatedAtMs) {
           await tx.delete(journalVouchers).where(eq(journalVouchers.id, ev.id));
         }
+      }
+    }
+  }
+
+  // 1b. Fiscal Years
+  if (Array.isArray(data.fiscalYears) && data.fiscalYears.length > 0) {
+    const exFys = [...existingFysBeforeTx];
+    for (const fy of data.fiscalYears) {
+      if (!fy || !fy.title) continue;
+      const code = String(fy.code || fy.id || '').trim();
+      const title = sanitizePersianText(fy.title);
+      const incMs = extractUpdatedAtMs(fy);
+      const isIncSeed = Boolean(fy._isDefaultSeed) || incMs <= 1000;
+      const match = exFys.find((x) => (fy.id && x.id === Number(fy.id)) || (code && x.code === code));
+
+      // Server already has authoritative fiscal year(s) -> NEVER let a freshly booted client's
+      // _isDefaultSeed fallback overwrite or inject an extra year.
+      if (exFys.length > 0 && isIncSeed && options.applyTombstones) {
+        continue;
+      }
+      if (match && isIncSeed) {
+        continue;
+      }
+      if (match && options.applyTombstones && (match.isClosed || match.status === 'closed')) {
+        // Never allow reopening an already-closed fiscal year via sync
+        continue;
+      }
+      const isClosedVal = Boolean(fy.isClosed || fy.status === 'closed');
+      const values = {
+        code: code || String(Math.round(Date.now() / 1000)),
+        title,
+        startDate: toDateOrNow(fy.startDate),
+        endDate: toDateOrNow(fy.endDate),
+        status: isClosedVal ? 'closed' : 'open',
+        isClosed: isClosedVal,
+        closedAt: toDateOrNull(fy.closedAt),
+        closingCutoffDate: toDateOrNull(fy.closingCutoffDate),
+        closedByName: sanitizePersianText(fy.closedByName) || null,
+        closingTempVoucherId: toIntOrNull(fy.closingTempVoucherId),
+        closingTempVoucherNumber: toIntOrNull(fy.closingTempVoucherNumber),
+        closingFinalVoucherId: toIntOrNull(fy.closingFinalVoucherId),
+        closingFinalVoucherNumber: toIntOrNull(fy.closingFinalVoucherNumber),
+        openingVoucherId: toIntOrNull(fy.openingVoucherId),
+        openingVoucherNumber: toIntOrNull(fy.openingVoucherNumber),
+        nextFiscalYearId: toIntOrNull(fy.nextFiscalYearId),
+        previousFiscalYearId: toIntOrNull(fy.previousFiscalYearId),
+        closingSummary: fy.closingSummary ?? null,
+        notes: sanitizePersianText(fy.notes) || null,
+        createdAt: toDateOrNow(fy.createdAt),
+        updatedAt: toDateOrNow(fy.updatedAt),
+        updatedAtMs: incMs,
+      };
+      if (match) {
+        if (incMs >= match.updatedAtMs) {
+          await tx.update(fiscalYears).set(values).where(eq(fiscalYears.id, match.id));
+        }
+      } else {
+        const insertVals =
+          fy.id && !exFys.some((x) => x.id === Number(fy.id)) ? { id: Number(fy.id), ...values } : values;
+        const [ins] = await tx.insert(fiscalYears).values(insertVals).returning();
+        if (ins) exFys.push(ins);
       }
     }
   }
@@ -628,12 +856,19 @@ async function applySnapshotUpsertInTx(
     }
   }
 
-  // 3. Accounts (upsert by unique code)
+  // 3. Accounts (upsert by unique code, protecting existing accounts against _isDefaultSeed / stale client overwrites)
   if (Array.isArray(data.accounts)) {
+    const existingAccounts = await tx.select().from(accounts);
+    const existingAccByCode = new Map(existingAccounts.map((acc) => [String(acc.code).trim(), acc]));
     for (const a of data.accounts) {
       if (!a || !a.code) continue;
       const code = String(a.code).trim();
       const incMs = extractUpdatedAtMs(a);
+      const isIncSeed = Boolean(a._isDefaultSeed) || incMs <= 1000;
+      const exAcc = existingAccByCode.get(code);
+      if (exAcc && options.applyTombstones && (isIncSeed || incMs < exAcc.updatedAtMs)) {
+        continue;
+      }
       await tx
         .insert(accounts)
         .values({
@@ -652,6 +887,7 @@ async function applySnapshotUpsertInTx(
             name: sanitizePersianText(a.name),
             type: String(a.type || 'asset'),
             description: sanitizePersianText(a.description) || null,
+            isDefaultSeed: Boolean(a._isDefaultSeed ?? false),
             updatedAt: toDateOrNow(a.updatedAt),
             updatedAtMs: incMs,
           },
@@ -931,14 +1167,23 @@ async function applySnapshotUpsertInTx(
           .filter((n: number | null): n is number => n !== null && n > 0)
       )
     );
-    const existingOrderMap = new Map<number, number>();
+    const existingOrderMap = new Map<number, { updatedAtMs: number; createdAt: Date; fiscalYearId: number | null }>();
     if (incomingInvNums.length > 0) {
       const existingRows = await tx
-        .select({ invoiceNumber: orders.invoiceNumber, updatedAtMs: orders.updatedAtMs })
+        .select({
+          invoiceNumber: orders.invoiceNumber,
+          createdAt: orders.createdAt,
+          fiscalYearId: orders.fiscalYearId,
+          updatedAtMs: orders.updatedAtMs,
+        })
         .from(orders)
         .where(inArray(orders.invoiceNumber, incomingInvNums));
       for (const row of existingRows) {
-        existingOrderMap.set(row.invoiceNumber, row.updatedAtMs);
+        existingOrderMap.set(row.invoiceNumber, {
+          updatedAtMs: row.updatedAtMs,
+          createdAt: row.createdAt,
+          fiscalYearId: row.fiscalYearId,
+        });
       }
     }
 
@@ -947,11 +1192,24 @@ async function applySnapshotUpsertInTx(
       const invNum = toIntOrNull(o?.invoiceNumber);
       if (!invNum || invNum <= 0) continue;
       const incMs = extractUpdatedAtMs(o);
-      const exMs = existingOrderMap.get(invNum);
+      const exRow = existingOrderMap.get(invNum);
+      const exMs = exRow?.updatedAtMs;
+      const orderDate = toDateOrNow(o.createdAt);
+      const orderFyId = toIntOrNull(o.fiscalYearId);
+
+      if (
+        exRow &&
+        (isTargetInClosedFy(exRow.createdAt, exRow.fiscalYearId) || isTargetInClosedFy(orderDate, orderFyId))
+      ) {
+        continue;
+      }
+      if (!exRow && isTargetInClosedFy(orderDate, orderFyId)) {
+        continue;
+      }
 
       const cleanOrderRow = {
         invoiceNumber: invNum,
-        createdAt: toDateOrNow(o.createdAt),
+        createdAt: orderDate,
         customerPhone: String(o.customerPhone || ''),
         customerName: sanitizePersianText(o.customerName) || null,
         customerSubscriptionCode: o.customerSubscriptionCode ? String(o.customerSubscriptionCode) : null,
@@ -978,6 +1236,7 @@ async function applySnapshotUpsertInTx(
         cardAmount: toIntOrNull(o.cardAmount),
         personId: toIntOrNull(o.personId),
         cogsAmount: toIntOrNull(o.cogsAmount),
+        fiscalYearId: orderFyId,
         updatedAt: toDateOrNow(o.updatedAt || o.createdAt),
         updatedAtMs: Math.max(incMs, exMs || 0),
       };
@@ -1008,14 +1267,23 @@ async function applySnapshotUpsertInTx(
           .filter((n: number | null): n is number => n !== null && n > 0)
       )
     );
-    const existingVMap = new Map<number, number>();
+    const existingVMap = new Map<number, { updatedAtMs: number; date: Date; fiscalYearId: number | null }>();
     if (incomingVNums.length > 0) {
       const existingRows = await tx
-        .select({ voucherNumber: journalVouchers.voucherNumber, updatedAtMs: journalVouchers.updatedAtMs })
+        .select({
+          voucherNumber: journalVouchers.voucherNumber,
+          date: journalVouchers.date,
+          fiscalYearId: journalVouchers.fiscalYearId,
+          updatedAtMs: journalVouchers.updatedAtMs,
+        })
         .from(journalVouchers)
         .where(inArray(journalVouchers.voucherNumber, incomingVNums));
       for (const row of existingRows) {
-        existingVMap.set(row.voucherNumber, row.updatedAtMs);
+        existingVMap.set(row.voucherNumber, {
+          updatedAtMs: row.updatedAtMs,
+          date: row.date,
+          fiscalYearId: row.fiscalYearId,
+        });
       }
     }
 
@@ -1024,11 +1292,24 @@ async function applySnapshotUpsertInTx(
       const vNum = toIntOrNull(v?.voucherNumber);
       if (!vNum || vNum <= 0) continue;
       const incMs = extractUpdatedAtMs(v);
-      const exMs = existingVMap.get(vNum);
+      const exRow = existingVMap.get(vNum);
+      const exMs = exRow?.updatedAtMs;
+      const vDate = toDateOrNow(v.date);
+      const vFyId = toIntOrNull(v.fiscalYearId);
+
+      if (
+        exRow &&
+        (isTargetInClosedFy(exRow.date, exRow.fiscalYearId) || isTargetInClosedFy(vDate, vFyId))
+      ) {
+        continue;
+      }
+      if (!exRow && isTargetInClosedFy(vDate, vFyId)) {
+        continue;
+      }
 
       const cleanVoucherRow = {
         voucherNumber: vNum,
-        date: toDateOrNow(v.date),
+        date: vDate,
         description: sanitizePersianText(v.description),
         type: String(v.type || 'auto_sale'),
         referenceId: toIntOrNull(v.referenceId),
@@ -1037,6 +1318,7 @@ async function applySnapshotUpsertInTx(
         bankName: sanitizePersianText(v.bankName) || null,
         lines: Array.isArray(v.lines) ? v.lines : [],
         totalAmount: toIntZero(v.totalAmount),
+        fiscalYearId: vFyId,
         updatedAt: toDateOrNow(v.updatedAt || v.date),
         updatedAtMs: Math.max(incMs, exMs || 0),
       };
@@ -1089,6 +1371,8 @@ async function applySnapshotUpsertInTx(
       const type = String(t.type || 'out_sale_bom');
       const sig = `${matId}|${d.toISOString()}|${type}|${qty}|${desc}`;
       if (existingSig.has(sig)) continue;
+      const txFyId = toIntOrNull(t.fiscalYearId);
+      if (isTargetInClosedFy(d, txFyId)) continue;
       existingSig.add(sig);
       toInsert.push({
         materialId: matId,
@@ -1106,6 +1390,7 @@ async function applySnapshotUpsertInTx(
         paymentMethod: t.paymentMethod ? String(t.paymentMethod) : null,
         bankName: sanitizePersianText(t.bankName) || null,
         description: desc,
+        fiscalYearId: txFyId,
         updatedAt: toDateOrNow(t.updatedAt || d),
         updatedAtMs: extractUpdatedAtMs(t),
       });
@@ -1137,6 +1422,7 @@ async function applySnapshotUpsertInTx(
         description: sanitizePersianText(ch.description),
         status: String(ch.status || 'pending'),
         clearedAt: toDateOrNull(ch.clearedAt),
+        fiscalYearId: toIntOrNull(ch.fiscalYearId),
         updatedAt: toDateOrNow(ch.updatedAt),
         updatedAtMs: incMs,
       };
@@ -1158,9 +1444,17 @@ async function applySnapshotUpsertInTx(
       const bNum = toIntZero(kp.batchNumber);
       const incMs = extractUpdatedAtMs(kp);
       const match = exKp.find((x) => (bNum > 0 && x.batchNumber === bNum) || (kp.id && x.id === Number(kp.id)));
+      const kpDate = toDateOrNow(kp.createdAt);
+      const kpFyId = toIntOrNull(kp.fiscalYearId);
+      if (match && (isTargetInClosedFy(match.createdAt, match.fiscalYearId) || isTargetInClosedFy(kpDate, kpFyId))) {
+        continue;
+      }
+      if (!match && isTargetInClosedFy(kpDate, kpFyId)) {
+        continue;
+      }
       const values = {
         batchNumber: bNum || 1,
-        createdAt: toDateOrNow(kp.createdAt),
+        createdAt: kpDate,
         shiftLabel: sanitizePersianText(kp.shiftLabel),
         chefName: sanitizePersianText(kp.chefName),
         items: Array.isArray(kp.items) ? kp.items : [],
@@ -1170,6 +1464,7 @@ async function applySnapshotUpsertInTx(
         totalLaborAndOverheadCost: toIntZero(kp.totalLaborAndOverheadCost),
         totalBatchCost: toIntZero(kp.totalBatchCost),
         notes: sanitizePersianText(kp.notes) || null,
+        fiscalYearId: kpFyId,
         updatedAt: toDateOrNow(kp.updatedAt),
         updatedAtMs: incMs,
       };
@@ -1196,6 +1491,13 @@ async function applySnapshotUpsertInTx(
           (dateLabel && x.dateLabel === dateLabel && Math.abs(new Date(x.closedAt).getTime() - closedAt.getTime()) < 60000) ||
           (cc.id && x.id === Number(cc.id))
       );
+      const ccFyId = toIntOrNull(cc.fiscalYearId);
+      if (match && (isTargetInClosedFy(match.closedAt, match.fiscalYearId) || isTargetInClosedFy(closedAt, ccFyId))) {
+        continue;
+      }
+      if (!match && isTargetInClosedFy(closedAt, ccFyId)) {
+        continue;
+      }
       const values = {
         closedAt,
         dateLabel,
@@ -1210,6 +1512,7 @@ async function applySnapshotUpsertInTx(
         totalCredit: toIntZero(cc.totalCredit),
         bankBreakdown: Array.isArray(cc.bankBreakdown) ? cc.bankBreakdown : [],
         notes: sanitizePersianText(cc.notes) || null,
+        fiscalYearId: ccFyId,
         updatedAt: toDateOrNow(cc.updatedAt || closedAt),
         updatedAtMs: incMs,
       };
@@ -1234,6 +1537,7 @@ async function syncPgSequencesInTx(
     'menu_items',
     'customers',
     'orders',
+    'fiscal_years',
     'accounts',
     'bank_accounts',
     'persons',
@@ -1326,6 +1630,7 @@ export async function rawResetDatabaseInPg(
     await db.transaction(async (tx) => {
       await tx.delete(syncTombstones);
       await tx.delete(orders);
+      await tx.delete(fiscalYears);
       await tx.delete(journalVouchers);
       await tx.delete(inventoryTransactions);
       await tx.delete(kitchenProductions);
@@ -1344,6 +1649,7 @@ export async function rawResetDatabaseInPg(
 
       if (cleanData && typeof cleanData === 'object') {
         await applySnapshotUpsertInTx(tx, cleanData, { applyTombstones: false });
+        await ensureDefaultFiscalYearAndAccountsInPg(tx);
         await syncPgSequencesInTx(tx);
       }
 

@@ -3,6 +3,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db, Order, repairExcessZeroInflationInDatabase } from '../../lib/db';
 import { sanitizeOrderMonetaryValues, summarizeCashierSettlements } from '../../lib/accountingEngine';
 import { formatCurrency } from '../../lib/utils';
+import { useFiscalYear } from '../../lib/useFiscalYear';
 import InvoiceEditDeleteModal from '../Common/InvoiceEditDeleteModal';
 import {
   format,
@@ -15,13 +16,13 @@ import {
   endOfMonth,
   isWithinInterval,
 } from 'date-fns-jalali';
-import { TrendingUp, Receipt, Users, Building2, Wallet, Edit3 } from 'lucide-react';
+import { TrendingUp, Receipt, Users, Building2, Wallet, Edit3, Calendar, Lock } from 'lucide-react';
 import DatePicker from 'react-multi-date-picker';
 import persian from 'react-date-object/calendars/persian';
 import persian_fa from 'react-date-object/locales/persian_fa';
 import DateObject from 'react-date-object';
 
-type DatePreset = 'today' | 'yesterday' | 'this_week' | 'this_month' | 'custom';
+type DatePreset = 'today' | 'yesterday' | 'this_week' | 'this_month' | 'fiscal_year' | 'custom';
 
 export default function ReportsScreen() {
   const [preset, setPreset] = useState<DatePreset>('today');
@@ -54,11 +55,26 @@ export default function ReportsScreen() {
     new DateObject({ calendar: persian }),
   ]);
 
+  const {
+    fiscalYears,
+    selectedFiscalYear,
+    selectedFiscalYearId,
+    setSelectedFiscalYearId,
+    isViewingClosedYear,
+    filterBySelectedYear,
+  } = useFiscalYear();
+
   const orders = useLiveQuery(() => db.orders.toArray());
 
   useEffect(() => {
     repairExcessZeroInflationInDatabase().catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (isViewingClosedYear) {
+      setPreset('fiscal_year');
+    }
+  }, [isViewingClosedYear]);
 
   const effectiveUnit: 'toman' | 'rial' = useMemo(() => {
     if (settings?.currencyUnit === 'rial') return 'rial';
@@ -69,6 +85,18 @@ export default function ReportsScreen() {
 
   const filteredOrders = useMemo(() => {
     if (!orders) return [];
+
+    const yearScopedOrders = filterBySelectedYear(
+      orders,
+      (o) => o.createdAt,
+      (o) => o.fiscalYearId
+    );
+
+    if (preset === 'fiscal_year') {
+      return yearScopedOrders
+        .filter((order) => order.status === 'paid')
+        .map((order) => sanitizeOrderMonetaryValues(order, effectiveUnit).order as Order);
+    }
 
     const now = new Date();
     let startDate: Date;
@@ -115,13 +143,13 @@ export default function ReportsScreen() {
         endDate = endOfDay(now);
     }
 
-    return orders
+    return yearScopedOrders
       .filter((order) => {
         if (order.status !== 'paid') return false;
         return isWithinInterval(new Date(order.createdAt), { start: startDate, end: endDate });
       })
       .map((order) => sanitizeOrderMonetaryValues(order, effectiveUnit).order as Order);
-  }, [orders, preset, customRange, effectiveUnit]);
+  }, [orders, filterBySelectedYear, preset, customRange, effectiveUnit]);
 
   const settlementSummary = useMemo(
     () => summarizeCashierSettlements(filteredOrders, effectiveUnit),
@@ -184,7 +212,29 @@ export default function ReportsScreen() {
             </p>
           </div>
 
-          <div className="flex flex-col sm:flex-row gap-3 w-full md:w-auto">
+          <div className="flex flex-col sm:flex-row gap-2.5 w-full md:w-auto items-stretch sm:items-center">
+            {fiscalYears.length > 0 && (
+              <div className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-300 bg-slate-50">
+                <Calendar size={14} className="text-slate-500 shrink-0" />
+                <select
+                  aria-label="سال مالی گزارش"
+                  value={selectedFiscalYearId || ''}
+                  onChange={(e) => {
+                    const id = Number(e.target.value);
+                    if (id) setSelectedFiscalYearId(id);
+                  }}
+                  className="bg-transparent text-xs sm:text-sm font-extrabold text-slate-800 outline-none cursor-pointer"
+                >
+                  {fiscalYears.map((fy) => (
+                    <option key={fy.id} value={fy.id}>
+                      {fy.title} {fy.isClosed || fy.status === 'closed' ? '(بسته)' : '(جاری)'}
+                    </option>
+                  ))}
+                </select>
+                {isViewingClosedYear && <Lock size={13} className="text-amber-600 shrink-0" />}
+              </div>
+            )}
+
             <select
               value={preset}
               onChange={(e) => setPreset(e.target.value as DatePreset)}
@@ -194,6 +244,7 @@ export default function ReportsScreen() {
               <option value="yesterday">فروش دیروز</option>
               <option value="this_week">فروش این هفته</option>
               <option value="this_month">فروش این ماه</option>
+              <option value="fiscal_year">کل سال مالی ({selectedFiscalYear?.title || 'جاری'})</option>
               <option value="custom">بازه سفارشی...</option>
             </select>
 

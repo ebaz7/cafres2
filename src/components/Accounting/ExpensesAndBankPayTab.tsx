@@ -9,6 +9,8 @@ import {
   deleteJournalVoucherAndSyncBanks,
   updateJournalVoucherAndSyncBanks,
 } from '../../lib/db';
+import { FiscalYearLockedError } from '../../lib/fiscalYearEngine';
+import { useFiscalYear } from '../../lib/useFiscalYear';
 import { formatCurrency, getCurrencyLabel } from '../../lib/utils';
 import { pushToCentralServer } from '../../lib/networkSync';
 import FormattedNumberInput from '../Common/FormattedNumberInput';
@@ -23,12 +25,13 @@ import {
   FileText,
   Calendar,
   Printer,
-  Search,
   PieChart,
   Edit2,
   Trash2,
   X,
   Save,
+  Lock,
+  AlertCircle,
 } from 'lucide-react';
 
 interface Props {
@@ -44,10 +47,12 @@ export default function ExpensesAndBankPayTab({
   persons,
   vouchers,
 }: Props) {
+  const { isViewingClosedYear, isDateInClosedYear } = useFiscalYear();
   const [subMode, setSubMode] = useState<
     'expense' | 'bank_pay' | 'bank_statement' | 'expense_statement' | 'banks'
   >('expense');
   const [feedback, setFeedback] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
   const currencyLabel = getCurrencyLabel();
 
   // 1. Simple Restaurant Expense Form
@@ -157,6 +162,10 @@ export default function ExpensesAndBankPayTab({
   const openEditVoucherModalByNumber = (voucherNumber: number) => {
     const v = vouchers.find((x) => x.voucherNumber === voucherNumber);
     if (!v) return;
+    if (isViewingClosedYear || isDateInClosedYear(v.date, v.fiscalYearId) || v.type === 'opening') {
+      setErrorMsg('اسناد سال مالی بسته شده یا سند افتتاحیه از این بخش قابل ویرایش نیستند.');
+      return;
+    }
     setEditingVoucher(v);
     setEditVoucherAmount(v.totalAmount);
     setEditVoucherDesc(v.description);
@@ -165,6 +174,10 @@ export default function ExpensesAndBankPayTab({
   const handleSaveVoucherQuickEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingVoucher || !editingVoucher.id) return;
+    if (isViewingClosedYear || isDateInClosedYear(editingVoucher.date, editingVoucher.fiscalYearId)) {
+      setErrorMsg('سال مالی بسته شده است و امکان ویرایش سند وجود ندارد.');
+      return;
+    }
     const newAmt = Math.max(1, Math.round(Number(editVoucherAmount) || 0));
     const ratio = editingVoucher.totalAmount > 0 ? newAmt / editingVoucher.totalAmount : 1;
 
@@ -174,18 +187,26 @@ export default function ExpensesAndBankPayTab({
       credit: l.credit > 0 ? (editingVoucher.lines.filter((x) => x.credit > 0).length === 1 ? newAmt : Math.round(l.credit * ratio)) : 0,
     }));
 
-    await updateJournalVoucherAndSyncBanks(editingVoucher.id, {
-      description: editVoucherDesc.trim() || editingVoucher.description,
-      lines: updatedLines,
-    });
-    setEditingVoucher(null);
-    await pushToCentralServer(false);
-    showToast(`سند شماره #${editingVoucher.voucherNumber} ویرایش شد و موجودی بانک اصلاح گردید.`);
+    try {
+      await updateJournalVoucherAndSyncBanks(editingVoucher.id, {
+        description: editVoucherDesc.trim() || editingVoucher.description,
+        lines: updatedLines,
+      });
+      setEditingVoucher(null);
+      await pushToCentralServer(false);
+      showToast(`سند شماره #${editingVoucher.voucherNumber} ویرایش شد و موجودی بانک اصلاح گردید.`);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'خطا در ویرایش سند.');
+    }
   };
 
   const handleDeleteVoucherByNumber = async (voucherNumber: number) => {
     const v = vouchers.find((x) => x.voucherNumber === voucherNumber);
     if (!v || !v.id) return;
+    if (isViewingClosedYear || isDateInClosedYear(v.date, v.fiscalYearId) || v.type === 'opening') {
+      setErrorMsg('اسناد سال مالی بسته شده یا سند افتتاحیه قابل حذف نیستند.');
+      return;
+    }
     if (
       !window.confirm(
         `آیا از حذف این تراکنش (سند #${v.voucherNumber} - ${v.description}) اطمینان دارید؟ موجودی بانک به صورت خودکار اصلاح می‌شود.`
@@ -193,13 +214,22 @@ export default function ExpensesAndBankPayTab({
     ) {
       return;
     }
-    await deleteJournalVoucherAndSyncBanks(v.id);
-    await pushToCentralServer(false);
-    showToast(`تراکنش سند #${v.voucherNumber} حذف شد و موجودی اصلاح گردید.`);
+    try {
+      await deleteJournalVoucherAndSyncBanks(v.id);
+      await pushToCentralServer(false);
+      showToast(`تراکنش سند #${v.voucherNumber} حذف شد و موجودی اصلاح گردید.`);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'خطا در حذف سند.');
+    }
   };
 
   const handleRecordExpense = async (e: React.FormEvent) => {
     e.preventDefault();
+    setErrorMsg('');
+    if (isViewingClosedYear || isDateInClosedYear(new Date())) {
+      setErrorMsg('سال مالی انتخاب شده بسته شده است. برای ثبت هزینه به سال مالی جاری بازگردید.');
+      return;
+    }
     const amount = Math.round(Number(expAmount) || 0);
     if (amount <= 0) return;
 
@@ -210,47 +240,48 @@ export default function ExpensesAndBankPayTab({
     const person = persons.find((p) => p.id === Number(expPersonId));
 
     if (expPayFrom === 'credit' && !person) {
-      alert('برای ثبت طلب (هزینه تعهدی بدون پرداخت آنی)، لطفاً شخص یا پرسنل مورد نظر را انتخاب کنید.');
+      setErrorMsg('برای ثبت طلب (هزینه تعهدی بدون پرداخت آنی)، لطفاً شخص یا پرسنل مورد نظر را انتخاب کنید.');
       return;
     }
 
     const description =
       expDesc.trim() || `ثبت ${expAcc.name}${person ? ` (${person.name})` : ''}`;
 
-    if (expPayFrom === 'credit' && person) {
-      // Accrue expense and credit the person (ثبت طلب برای شخص / بستانکار شدن شخص)
-      await recordJournalVoucher({
-        date: new Date(),
-        description: `${description} - ثبت طلب در حساب ${person.name}`,
-        type: 'auto_expense',
-        referenceId: person.id,
-        lines: [
-          {
-            accountCode: expAcc.code,
-            accountName: expAcc.name,
-            debit: amount,
-            credit: 0,
-            description: `${description} (شناسایی هزینه)`,
-          },
-          {
-            accountCode: '201',
-            accountName: 'حساب‌های پرداختنی (تأمین‌کنندگان و پرسنل)',
-            personId: person.id,
-            personName: person.name,
-            debit: 0,
-            credit: amount,
-            description: `ثبت طلب ${person.name} بابت ${expAcc.name}`,
-          },
-        ],
-      });
-      setExpAmount(0);
-      setExpDesc('');
-      await pushToCentralServer(false);
-      showToast(
-        `مبلغ ${formatCurrency(amount)} به عنوان طلب (بستانکار) در حساب «${person.name}» و سرفصل «${expAcc.name}» ثبت شد.`
-      );
-      return;
-    }
+    try {
+      if (expPayFrom === 'credit' && person) {
+        // Accrue expense and credit the person (ثبت طلب برای شخص / بستانکار شدن شخص)
+        await recordJournalVoucher({
+          date: new Date(),
+          description: `${description} - ثبت طلب در حساب ${person.name}`,
+          type: 'auto_expense',
+          referenceId: person.id,
+          lines: [
+            {
+              accountCode: expAcc.code,
+              accountName: expAcc.name,
+              debit: amount,
+              credit: 0,
+              description: `${description} (شناسایی هزینه)`,
+            },
+            {
+              accountCode: '201',
+              accountName: 'حساب‌های پرداختنی (تأمین‌کنندگان و پرسنل)',
+              personId: person.id,
+              personName: person.name,
+              debit: 0,
+              credit: amount,
+              description: `ثبت طلب ${person.name} بابت ${expAcc.name}`,
+            },
+          ],
+        });
+        setExpAmount(0);
+        setExpDesc('');
+        await pushToCentralServer(false);
+        showToast(
+          `مبلغ ${formatCurrency(amount)} به عنوان طلب (بستانکار) در حساب «${person.name}» و سرفصل «${expAcc.name}» ثبت شد.`
+        );
+        return;
+      }
 
     // Check if this is a salary payment to a staff member who already has automatic monthly salary
     const isStaffWithAutoSalary =
@@ -353,19 +384,33 @@ export default function ExpensesAndBankPayTab({
       });
     }
 
-    setExpAmount(0);
-    setExpDesc('');
-    await pushToCentralServer(false);
-    showToast(`هزینه «${expAcc.name}» به مبلغ ${formatCurrency(amount)} ثبت و سند دوبل صادر شد.`);
+      setExpAmount(0);
+      setExpDesc('');
+      await pushToCentralServer(false);
+      showToast(`هزینه «${expAcc.name}» به مبلغ ${formatCurrency(amount)} ثبت و سند دوبل صادر شد.`);
+    } catch (err: any) {
+      if (err instanceof FiscalYearLockedError) {
+        setErrorMsg(err.message);
+      } else {
+        setErrorMsg(err?.message || 'خطا در ثبت هزینه.');
+      }
+    }
   };
 
   const handleBankPayment = async (e: React.FormEvent) => {
     e.preventDefault();
+    setErrorMsg('');
+    if (isViewingClosedYear || isDateInClosedYear(new Date())) {
+      setErrorMsg('سال مالی انتخاب شده بسته شده است. برای ثبت پرداخت از سال مالی جاری استفاده کنید.');
+      return;
+    }
     const amount = Math.round(Number(payAmount) || 0);
     if (amount <= 0) return;
 
     const selectedBank = banks.find((b) => b.id === Number(payBankId)) || banks[0];
     if (!selectedBank) return;
+
+    try {
 
     if (payTargetType === 'person') {
       const person = persons.find((p) => p.id === Number(payPersonId)) || persons[0];
@@ -434,64 +479,82 @@ export default function ExpensesAndBankPayTab({
       );
     }
 
-    setPayAmount(0);
-    setPayDesc('');
-    await pushToCentralServer(false);
+      setPayAmount(0);
+      setPayDesc('');
+      await pushToCentralServer(false);
+    } catch (err: any) {
+      if (err instanceof FiscalYearLockedError) {
+        setErrorMsg(err.message);
+      } else {
+        setErrorMsg(err?.message || 'خطا در ثبت پرداخت بانکی.');
+      }
+    }
   };
 
   const handleAddBank = async (e: React.FormEvent) => {
     e.preventDefault();
+    setErrorMsg('');
     if (!newBankName.trim()) return;
     const initBal = Math.round(Number(newInitBalance) || 0);
-
-    const bankId = (await db.bankAccounts.add({
-      bankName: newBankName.trim(),
-      accountNumber: '',
-      cardNumber: newCardNum.trim() || '----',
-      hasPos: newHasPos,
-      hasChequeBook: newHasChequeBook,
-      chequeBookSeries: newChequeSeries.trim() || undefined,
-      chequeBookPages: Number(newChequePages) || 50,
-      initialBalance: initBal,
-      currentBalance: initBal,
-      isDefaultPos: false,
-      isActive: true,
-    })) as number;
-
-    if (initBal > 0) {
-      await recordJournalVoucher({
-        date: new Date(),
-        description: `موجودی اول دوره ${newBankName.trim()}`,
-        type: 'manual',
-        bankId,
-        bankName: newBankName.trim(),
-        lines: [
-          {
-            accountCode: '102',
-            accountName: 'موجودی بانک‌ها و کارتخوان‌ها',
-            debit: initBal,
-            credit: 0,
-            description: `موجودی اولیه ${newBankName.trim()}`,
-          },
-          {
-            accountCode: '301',
-            accountName: 'سرمایه اولیه و جاری شرکا',
-            debit: 0,
-            credit: initBal,
-            description: 'تراز افتتاحیه بانک',
-          },
-        ],
-      });
+    if (initBal > 0 && (isViewingClosedYear || isDateInClosedYear(new Date()))) {
+      setErrorMsg('برای ثبت بانک جدید با موجودی اول دوره، ابتدا سال مالی جاری را انتخاب کنید.');
+      return;
     }
 
-    setNewBankName('');
-    setNewCardNum('');
-    setNewInitBalance(0);
-    setNewHasPos(true);
-    setNewHasChequeBook(false);
-    setNewChequeSeries('');
-    await pushToCentralServer(false);
-    showToast('حساب بانکی، دستگاه پوز و دسته چک جدید اضافه و روی سرور مرکزی همگام‌سازی شد.');
+    try {
+      const bankId = (await db.bankAccounts.add({
+        bankName: newBankName.trim(),
+        accountNumber: '',
+        cardNumber: newCardNum.trim() || '----',
+        hasPos: newHasPos,
+        hasChequeBook: newHasChequeBook,
+        chequeBookSeries: newChequeSeries.trim() || undefined,
+        chequeBookPages: Number(newChequePages) || 50,
+        initialBalance: initBal,
+        currentBalance: initBal,
+        isDefaultPos: false,
+        isActive: true,
+      })) as number;
+
+      if (initBal > 0) {
+        await recordJournalVoucher({
+          date: new Date(),
+          description: `موجودی اول دوره ${newBankName.trim()}`,
+          type: 'manual',
+          bankId,
+          bankName: newBankName.trim(),
+          lines: [
+            {
+              accountCode: '102',
+              accountName: 'موجودی بانک‌ها و کارتخوان‌ها',
+              bankId,
+              bankName: newBankName.trim(),
+              debit: initBal,
+              credit: 0,
+              description: `موجودی اولیه ${newBankName.trim()}`,
+            },
+            {
+              accountCode: '301',
+              accountName: 'سرمایه اولیه و جاری شرکا',
+              debit: 0,
+              credit: initBal,
+              description: 'تراز افتتاحیه بانک',
+            },
+          ],
+        });
+      }
+
+      setNewBankName('');
+      setNewCardNum('');
+      setNewInitBalance(0);
+      setNewHasPos(true);
+      setNewHasChequeBook(false);
+      setNewChequeSeries('');
+      await pushToCentralServer(false);
+      showToast('حساب بانکی، دستگاه پوز و دسته چک جدید اضافه و روی سرور مرکزی همگام‌سازی شد.');
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'خطا در ثبت حساب بانکی.');
+    }
   };
 
   // ---------------- Bank Statement Data Computation ----------------
@@ -505,14 +568,19 @@ export default function ExpensesAndBankPayTab({
 
     const bankVouchers = vouchers
       .filter((v) => {
-        // Linked via bankId or accountCode '102'
+        if (v.type === 'closing_temp' || v.type === 'closing_final') return false;
+        const hasLineWithBankId = v.lines.some((l) => l.accountCode === '102' && l.bankId !== undefined);
+        if (hasLineWithBankId) {
+          return v.lines.some((l) => l.accountCode === '102' && l.bankId === targetBank.id);
+        }
         const hasBankLink = v.bankId === targetBank.id;
-        const has102Line = v.lines.some((l) => l.accountCode === '102');
-        return hasBankLink || has102Line;
+        const hasUnscoped102Line = !v.bankId && v.lines.some((l) => l.accountCode === '102');
+        return hasBankLink || hasUnscoped102Line;
       })
       .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
 
-    let running = targetBank.initialBalance || 0;
+    const hasOpeningInYear = bankVouchers.some((v) => v.type === 'opening');
+    let running = hasOpeningInYear ? 0 : targetBank.initialBalance || 0;
     const rawLines: Array<{
       date: Date;
       voucherNumber: number;
@@ -531,18 +599,23 @@ export default function ExpensesAndBankPayTab({
       let wd = 0;
       let lineDesc = v.description;
       let personName = '';
+      const hasLineBankId = v.lines.some((l) => l.accountCode === '102' && l.bankId !== undefined);
 
       for (const l of v.lines) {
         if (l.accountCode === '102') {
+          if (hasLineBankId && l.bankId !== targetBank.id) continue;
           dep += Number(l.debit) || 0;
           wd += Number(l.credit) || 0;
+          if (hasLineBankId && l.description) {
+            lineDesc = l.description;
+          }
         } else {
           if (l.personName) personName = l.personName;
         }
       }
 
       // If bankId matches directly even if 102 line wasn't explicit
-      if (v.bankId === targetBank.id && dep === 0 && wd === 0) {
+      if (v.bankId === targetBank.id && dep === 0 && wd === 0 && !hasLineBankId) {
         for (const l of v.lines) {
           if (l.credit > 0) dep += l.credit;
           else if (l.debit > 0) wd += l.debit;
@@ -551,8 +624,10 @@ export default function ExpensesAndBankPayTab({
 
       if (dep > 0 || wd > 0) {
         running += dep - wd;
-        totalDeposit += dep;
-        totalWithdrawal += wd;
+        if (v.type !== 'opening') {
+          totalDeposit += dep;
+          totalWithdrawal += wd;
+        }
         rawLines.push({
           date: v.date,
           voucherNumber: v.voucherNumber,
@@ -589,9 +664,9 @@ export default function ExpensesAndBankPayTab({
       lines: filtered,
       totalDeposit,
       totalWithdrawal,
-      currentBalance: targetBank.currentBalance ?? running,
+      currentBalance: isViewingClosedYear ? running : (targetBank.currentBalance ?? running),
     };
-  }, [targetBank, vouchers, bankDatePreset, bankFromDate, bankToDate]);
+  }, [targetBank, vouchers, bankDatePreset, bankFromDate, bankToDate, isViewingClosedYear]);
 
   // ---------------- Expense Statement Data Computation ----------------
   const expenseStatementData = useMemo(() => {
@@ -734,10 +809,26 @@ export default function ExpensesAndBankPayTab({
         </button>
       </div>
 
+      {isViewingClosedYear && (
+        <div className="p-3 bg-amber-50 border border-amber-300 text-amber-950 rounded-xl text-xs font-extrabold flex items-center gap-2">
+          <Lock size={16} className="text-amber-700 shrink-0" />
+          <span>
+            سال مالی انتخاب شده بسته شده است. امکان ثبت هزینه جدید، پرداخت بانکی یا ویرایش/حذف تراکنش‌های این سال وجود ندارد.
+          </span>
+        </div>
+      )}
+
       {feedback && (
         <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl text-xs font-bold flex items-center gap-2">
           <CheckCircle2 size={16} />
           <span>{feedback}</span>
+        </div>
+      )}
+
+      {errorMsg && (
+        <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl text-xs font-bold flex items-center gap-2">
+          <AlertCircle size={16} />
+          <span>{errorMsg}</span>
         </div>
       )}
 
@@ -746,7 +837,9 @@ export default function ExpensesAndBankPayTab({
         <div className="max-w-2xl mx-auto">
           <form
             onSubmit={handleRecordExpense}
-            className="bg-white p-5 md:p-6 rounded-2xl border border-slate-200 space-y-4 shadow-2xs"
+            className={`bg-white p-5 md:p-6 rounded-2xl border border-slate-200 space-y-4 shadow-2xs ${
+              isViewingClosedYear ? 'opacity-65 pointer-events-none' : ''
+            }`}
           >
             <div className="border-b border-slate-100 pb-2.5">
               <h3 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
@@ -882,7 +975,9 @@ export default function ExpensesAndBankPayTab({
         <div className="max-w-2xl mx-auto">
           <form
             onSubmit={handleBankPayment}
-            className="bg-white p-5 md:p-6 rounded-2xl border border-slate-200 space-y-4 shadow-2xs"
+            className={`bg-white p-5 md:p-6 rounded-2xl border border-slate-200 space-y-4 shadow-2xs ${
+              isViewingClosedYear ? 'opacity-65 pointer-events-none' : ''
+            }`}
           >
             <div className="border-b border-slate-100 pb-2.5">
               <h3 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
@@ -1108,7 +1203,9 @@ export default function ExpensesAndBankPayTab({
               </span>
             </div>
             <div className="p-3 bg-blue-50 border border-blue-200 rounded-xl text-xs">
-              <span className="text-slate-500 font-bold block mb-0.5">موجودی زنده فعلی</span>
+              <span className="text-slate-500 font-bold block mb-0.5">
+                {isViewingClosedYear ? 'مانده پایان سال مالی' : 'موجودی زنده فعلی'}
+              </span>
               <span className="text-sm font-mono font-black text-blue-900">
                 {formatCurrency(bankStatementData.currentBalance)}
               </span>
@@ -1151,24 +1248,31 @@ export default function ExpensesAndBankPayTab({
                       {formatCurrency(l.runningBalance)}
                     </td>
                     <td className="py-2 px-3 text-center">
-                      <div className="flex items-center justify-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => openEditVoucherModalByNumber(l.voucherNumber)}
-                          className="p-1.5 text-blue-600 hover:bg-blue-50 rounded-lg cursor-pointer"
-                          title="ویرایش تراکنش بانکی"
-                        >
-                          <Edit2 size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteVoucherByNumber(l.voucherNumber)}
-                          className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
-                          title="حذف تراکنش بانکی"
-                        >
-                          <Trash2 size={14} />
-                        </button>
-                      </div>
+                      {isViewingClosedYear ? (
+                        <span className="inline-flex items-center gap-1 text-[10.5px] font-bold text-slate-400">
+                          <Lock size={12} />
+                          <span>بسته</span>
+                        </span>
+                      ) : (
+                        <div className="flex items-center justify-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => openEditVoucherModalByNumber(l.voucherNumber)}
+                            className="p-1.5 text-blue-600 hover:bg-blue-50 rounded-lg cursor-pointer"
+                            title="ویرایش تراکنش بانکی"
+                          >
+                            <Edit2 size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteVoucherByNumber(l.voucherNumber)}
+                            className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
+                            title="حذف تراکنش بانکی"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -1318,24 +1422,31 @@ export default function ExpensesAndBankPayTab({
                       {formatCurrency(l.amount)}
                     </td>
                     <td className="py-2 px-3 text-center">
-                      <div className="flex items-center justify-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => openEditVoucherModalByNumber(l.voucherNumber)}
-                          className="p-1.5 text-blue-600 hover:bg-blue-50 rounded-lg cursor-pointer"
-                          title="ویرایش هزینه"
-                        >
-                          <Edit2 size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteVoucherByNumber(l.voucherNumber)}
-                          className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
-                          title="حذف هزینه"
-                        >
-                          <Trash2 size={14} />
-                        </button>
-                      </div>
+                      {isViewingClosedYear ? (
+                        <span className="inline-flex items-center gap-1 text-[10.5px] font-bold text-slate-400">
+                          <Lock size={12} />
+                          <span>بسته</span>
+                        </span>
+                      ) : (
+                        <div className="flex items-center justify-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => openEditVoucherModalByNumber(l.voucherNumber)}
+                            className="p-1.5 text-blue-600 hover:bg-blue-50 rounded-lg cursor-pointer"
+                            title="ویرایش هزینه"
+                          >
+                            <Edit2 size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteVoucherByNumber(l.voucherNumber)}
+                            className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
+                            title="حذف هزینه"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      )}
                     </td>
                   </tr>
                 ))}

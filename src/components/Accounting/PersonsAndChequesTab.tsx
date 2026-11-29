@@ -10,10 +10,12 @@ import {
   deleteJournalVoucherAndSyncBanks,
   syncStaffMonthlySalaries,
   calculateStaffSalaryPeriods,
+  FiscalYearLockedError,
 } from '../../lib/db';
 import { classifyChequeDueStatus } from '../../lib/accountingEngine';
 import { formatCurrency, getCurrencyLabel } from '../../lib/utils';
 import { pushToCentralServer } from '../../lib/networkSync';
+import { useFiscalYear } from '../../lib/useFiscalYear';
 import FormattedNumberInput from '../Common/FormattedNumberInput';
 import { format } from 'date-fns-jalali';
 import {
@@ -35,6 +37,7 @@ import {
   Save,
   Wallet,
   Sparkles,
+  Lock,
 } from 'lucide-react';
 
 interface Props {
@@ -50,6 +53,7 @@ export default function PersonsAndChequesTab({
   banks,
   vouchers,
 }: Props) {
+  const { selectedFiscalYear, isViewingClosedYear, isDateInClosedYear } = useFiscalYear();
   const [section, setSection] = useState<'persons' | 'cheques'>('persons');
   const [roleFilter, setRoleFilter] = useState<'all' | PersonRole>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -62,6 +66,7 @@ export default function PersonsAndChequesTab({
   const [quickTxBankId, setQuickTxBankId] = useState<number>(banks[0]?.id || 0);
   const [quickTxDesc, setQuickTxDesc] = useState<string>('');
   const [feedback, setFeedback] = useState('');
+  const [lockError, setLockError] = useState('');
 
   // Date Range for Ledger/Statement
   const [dateRangePreset, setDateRangePreset] = useState<'all' | '30days' | 'thisMonth'>('all');
@@ -81,10 +86,12 @@ export default function PersonsAndChequesTab({
   const [pAccrueAtStart, setPAccrueAtStart] = useState<boolean>(true);
   const [pInitCreditAmount, setPInitCreditAmount] = useState<number>(0);
 
-  // Automatically sync staff monthly salaries on mount or when persons change
+  // Automatically sync staff monthly salaries on mount or when persons change (only on open fiscal year)
   useEffect(() => {
-    syncStaffMonthlySalaries();
-  }, [persons.length]);
+    if (!isViewingClosedYear) {
+      syncStaffMonthlySalaries().catch(() => {});
+    }
+  }, [persons.length, isViewingClosedYear]);
 
   const setStartDateMonthsAgo = (monthsAgo: number, isEditMode: boolean = false) => {
     const d = new Date();
@@ -143,6 +150,7 @@ export default function PersonsAndChequesTab({
     );
 
     for (const v of sortedVouchers) {
+      if (v.type === 'closing_temp' || v.type === 'closing_final') continue;
       for (const l of v.lines) {
         if (l.personId && map.has(l.personId)) {
           const entry = map.get(l.personId)!;
@@ -222,75 +230,108 @@ export default function PersonsAndChequesTab({
     };
   }, [selectedPersonForLedger, personBalances, dateRangePreset, customFromDate, customToDate]);
 
+  const showLockError = (msg: string) => {
+    setLockError(msg);
+    setTimeout(() => setLockError(''), 5000);
+  };
+
   const handleAddPerson = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!pName.trim()) return;
+    if (isViewingClosedYear) {
+      showLockError(
+        `سال مالی «${selectedFiscalYear?.title || ''}» بسته شده است و ثبت شخص یا سند در آن مجاز نیست.`
+      );
+      return;
+    }
     const startDate = pEmploymentStartDate ? new Date(pEmploymentStartDate) : new Date();
     const salary = pRole === 'staff' ? Math.max(0, Math.round(Number(pMonthlySalary) || 0)) : 0;
-
-    const newPersonId = await db.persons.add({
-      name: pName.trim(),
-      role: pRole,
-      phone: pPhone.trim(),
-      code: pCode.trim() || undefined,
-      description: pDesc.trim(),
-      initialBalance: 0,
-      monthlySalary: salary > 0 ? salary : undefined,
-      employmentStartDate: pRole === 'staff' ? startDate : undefined,
-      accrueCurrentMonthImmediately: pAccrueAtStart,
-      createdAt: new Date(),
-    });
-
-    // If an additional initial credit (طلب اول دوره) was entered for supplier/staff
     const initCredit = Math.max(0, Math.round(Number(pInitCreditAmount) || 0));
-    if (initCredit > 0) {
-      await recordJournalVoucher({
-        date: startDate,
-        description: `ثبت طلب اول دوره / کارکرد قبلی - ${pName.trim()}`,
-        type: 'manual',
-        referenceId: Number(newPersonId),
-        lines: [
-          {
-            accountCode: pRole === 'staff' ? '601' : '301',
-            accountName:
-              pRole === 'staff' ? 'هزینه حقوق و دستمزد پرسنل' : 'سرمایه اولیه و موجودی اول دوره',
-            debit: initCredit,
-            credit: 0,
-            description: `شناسایی طلب اولیه ${pName.trim()}`,
-          },
-          {
-            accountCode: '201',
-            accountName: 'حساب‌های پرداختنی (تأمین‌کنندگان و پرسنل)',
-            personId: Number(newPersonId),
-            personName: pName.trim(),
-            debit: 0,
-            credit: initCredit,
-            description: `طلب اول دوره ${pName.trim()}`,
-          },
-        ],
-      });
+
+    if ((initCredit > 0 || salary > 0) && isDateInClosedYear(startDate)) {
+      const closedFy = isDateInClosedYear(startDate);
+      showLockError(
+        `تاریخ شروع به کار (${pEmploymentStartDate}) داخل سال مالی بسته شده «${closedFy?.title || ''}» است و امکان صدور سند در آن وجود ندارد.`
+      );
+      return;
     }
 
-    // Automatically generate monthly salary credit vouchers from employmentStartDate up to now
-    const accruedCount = await syncStaffMonthlySalaries();
-    await pushToCentralServer(false);
+    try {
+      const newPersonId = await db.persons.add({
+        name: pName.trim(),
+        role: pRole,
+        phone: pPhone.trim(),
+        code: pCode.trim() || undefined,
+        description: pDesc.trim(),
+        initialBalance: 0,
+        monthlySalary: salary > 0 ? salary : undefined,
+        employmentStartDate: pRole === 'staff' ? startDate : undefined,
+        accrueCurrentMonthImmediately: pAccrueAtStart,
+        createdAt: new Date(),
+      });
 
-    setPName('');
-    setPPhone('');
-    setPCode('');
-    setPDesc('');
-    setPMonthlySalary(0);
-    setPInitCreditAmount(0);
-    showToast(
-      salary > 0
-        ? `پرسنل «${pName.trim()}» با حقوق ماهیانه ${formatCurrency(salary)} ثبت شد و ${accruedCount} سند طلب حقوق ماهانه اتوماتیک صادر گردید.`
-        : `شخص «${pName.trim()}» با موفقیت در سیستم حسابداری ثبت شد.`
-    );
+      // If an additional initial credit (طلب اول دوره) was entered for supplier/staff
+      if (initCredit > 0) {
+        await recordJournalVoucher({
+          date: startDate,
+          description: `ثبت طلب اول دوره / کارکرد قبلی - ${pName.trim()}`,
+          type: 'manual',
+          referenceId: Number(newPersonId),
+          lines: [
+            {
+              accountCode: pRole === 'staff' ? '601' : '301',
+              accountName:
+                pRole === 'staff' ? 'هزینه حقوق و دستمزد پرسنل' : 'سرمایه اولیه و موجودی اول دوره',
+              debit: initCredit,
+              credit: 0,
+              description: `شناسایی طلب اولیه ${pName.trim()}`,
+            },
+            {
+              accountCode: '201',
+              accountName: 'حساب‌های پرداختنی (تأمین‌کنندگان و پرسنل)',
+              personId: Number(newPersonId),
+              personName: pName.trim(),
+              debit: 0,
+              credit: initCredit,
+              description: `طلب اول دوره ${pName.trim()}`,
+            },
+          ],
+        });
+      }
+
+      // Automatically generate monthly salary credit vouchers from employmentStartDate up to now
+      const accruedCount = await syncStaffMonthlySalaries();
+      await pushToCentralServer(false);
+
+      setPName('');
+      setPPhone('');
+      setPCode('');
+      setPDesc('');
+      setPMonthlySalary(0);
+      setPInitCreditAmount(0);
+      showToast(
+        salary > 0
+          ? `پرسنل «${pName.trim()}» با حقوق ماهیانه ${formatCurrency(salary)} ثبت شد و ${accruedCount} سند طلب حقوق ماهانه اتوماتیک صادر گردید.`
+          : `شخص «${pName.trim()}» با موفقیت در سیستم حسابداری ثبت شد.`
+      );
+    } catch (err: any) {
+      if (err instanceof FiscalYearLockedError) {
+        showLockError(err.message);
+      } else {
+        showLockError(err?.message || 'خطا در ثبت شخص جدید.');
+      }
+    }
   };
 
   const handleUpdatePerson = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingPerson || !editingPerson.id) return;
+    if (isViewingClosedYear) {
+      showLockError(
+        `سال مالی «${selectedFiscalYear?.title || ''}» بسته شده است و امکان ویرایش پرسنل در این نما وجود ندارد.`
+      );
+      return;
+    }
     const salary =
       editingPerson.role === 'staff'
         ? Math.max(0, Math.round(Number(editingPerson.monthlySalary) || 0))
@@ -299,32 +340,48 @@ export default function PersonsAndChequesTab({
       ? new Date(editingPerson.employmentStartDate)
       : editingPerson.createdAt || new Date();
 
-    await db.persons.update(editingPerson.id, {
-      name: editingPerson.name.trim(),
-      role: editingPerson.role,
-      phone: editingPerson.phone?.trim() || '',
-      code: editingPerson.code?.trim() || '',
-      description: editingPerson.description?.trim() || '',
-      monthlySalary: salary > 0 ? salary : undefined,
-      employmentStartDate: editingPerson.role === 'staff' ? startDate : undefined,
-      accrueCurrentMonthImmediately: editingPerson.accrueCurrentMonthImmediately !== false,
-    });
+    try {
+      await db.persons.update(editingPerson.id, {
+        name: editingPerson.name.trim(),
+        role: editingPerson.role,
+        phone: editingPerson.phone?.trim() || '',
+        code: editingPerson.code?.trim() || '',
+        description: editingPerson.description?.trim() || '',
+        monthlySalary: salary > 0 ? salary : undefined,
+        employmentStartDate: editingPerson.role === 'staff' ? startDate : undefined,
+        accrueCurrentMonthImmediately: editingPerson.accrueCurrentMonthImmediately !== false,
+      });
 
-    // Re-sync monthly salary vouchers so any updated salary or start date takes effect immediately
-    await syncStaffMonthlySalaries();
-    await pushToCentralServer(false);
+      // Re-sync monthly salary vouchers so any updated salary or start date takes effect immediately
+      await syncStaffMonthlySalaries();
+      await pushToCentralServer(false);
 
-    showToast(
-      `اطلاعات «${editingPerson.name}» به‌روزرسانی شد و اسناد حقوق ماهیانه اتوماتیک همگام‌سازی گردید.`
-    );
-    setEditingPerson(null);
+      showToast(
+        `اطلاعات «${editingPerson.name}» به‌روزرسانی شد و اسناد حقوق ماهیانه اتوماتیک همگام‌سازی گردید.`
+      );
+      setEditingPerson(null);
+    } catch (err: any) {
+      if (err instanceof FiscalYearLockedError) {
+        showLockError(err.message);
+      } else {
+        showLockError(err?.message || 'خطا در ویرایش اطلاعات شخص.');
+      }
+    }
   };
 
   const handleQuickPersonTx = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!quickCreditPerson || !quickCreditPerson.id) return;
+    if (isViewingClosedYear || isDateInClosedYear(new Date())) {
+      showLockError(
+        `سال مالی «${selectedFiscalYear?.title || ''}» بسته شده است و ثبت تراکنش در آن مجاز نیست.`
+      );
+      return;
+    }
     const amt = Math.max(1, Math.round(Number(quickTxAmount) || 0));
     if (amt <= 0) return;
+
+    try {
 
     if (quickTxMode === 'credit_accrual') {
       const desc =
@@ -397,15 +454,32 @@ export default function PersonsAndChequesTab({
       );
     }
 
-    await pushToCentralServer(false);
-    setQuickCreditPerson(null);
-    setQuickTxAmount(0);
-    setQuickTxDesc('');
+      await pushToCentralServer(false);
+      setQuickCreditPerson(null);
+      setQuickTxAmount(0);
+      setQuickTxDesc('');
+    } catch (err: any) {
+      if (err instanceof FiscalYearLockedError) {
+        showLockError(err.message);
+      } else {
+        showLockError(err?.message || 'خطا در ثبت تراکنش شخص.');
+      }
+    }
   };
 
   const handleDeletePerson = async (person: Person) => {
     if (!person.id) return;
+    if (isViewingClosedYear) {
+      showLockError(
+        `سال مالی «${selectedFiscalYear?.title || ''}» بسته شده است و حذف اشخاص یا اسناد آن مجاز نیست.`
+      );
+      return;
+    }
     const relatedVouchers = vouchers.filter((v) => v.lines.some((l) => l.personId === person.id));
+    if (relatedVouchers.some((rv) => isDateInClosedYear(rv.date, rv.fiscalYearId))) {
+      showLockError('این شخص دارای اسناد در سال مالی بسته شده است و قابل حذف نیست.');
+      return;
+    }
     if (relatedVouchers.length > 0) {
       if (
         !confirm(
@@ -414,10 +488,15 @@ export default function PersonsAndChequesTab({
       ) {
         return;
       }
-      for (const rv of relatedVouchers) {
-        if (rv.id) {
-          await deleteJournalVoucherAndSyncBanks(rv.id);
+      try {
+        for (const rv of relatedVouchers) {
+          if (rv.id) {
+            await deleteJournalVoucherAndSyncBanks(rv.id);
+          }
         }
+      } catch (err: any) {
+        showLockError(err?.message || 'خطا در حذف اسناد مرتبط با شخص.');
+        return;
       }
     } else {
       if (!confirm(`آیا از حذف شخص «${person.name}» اطمینان دارید؟`)) return;
@@ -430,6 +509,13 @@ export default function PersonsAndChequesTab({
   const handleUpdateCheque = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingCheque || !editingCheque.id) return;
+    if (
+      isViewingClosedYear ||
+      isDateInClosedYear(editingCheque.issueDate, editingCheque.fiscalYearId)
+    ) {
+      showLockError('چک‌های متعلق به سال مالی بسته شده قابل ویرایش نیستند.');
+      return;
+    }
     const bank = banks.find((b) => b.id === Number(editingCheque.bankId));
     const person = persons.find((p) => p.id === Number(editingCheque.personId));
 
@@ -452,6 +538,10 @@ export default function PersonsAndChequesTab({
 
   const handleDeleteCheque = async (ch: Cheque) => {
     if (!ch.id) return;
+    if (isViewingClosedYear || isDateInClosedYear(ch.issueDate, ch.fiscalYearId)) {
+      showLockError('چک‌های ثبت شده در سال مالی بسته شده قابل حذف نیستند.');
+      return;
+    }
     if (
       !confirm(
         `آیا از حذف چک شماره «${ch.chequeNumber}» به مبلغ ${formatCurrency(ch.amount)} و اسناد حسابداری مرتبط با آن اطمینان دارید؟`
@@ -460,23 +550,33 @@ export default function PersonsAndChequesTab({
       return;
     }
 
-    // Delete any journal vouchers referencing this cheque number
-    const relatedVouchers = vouchers.filter(
-      (v) => v.type === 'auto_cheque' && v.description.includes(ch.chequeNumber)
-    );
-    for (const rv of relatedVouchers) {
-      if (rv.id) {
-        await deleteJournalVoucherAndSyncBanks(rv.id);
+    try {
+      // Delete any journal vouchers referencing this cheque number
+      const relatedVouchers = vouchers.filter(
+        (v) => v.type === 'auto_cheque' && v.description.includes(ch.chequeNumber)
+      );
+      for (const rv of relatedVouchers) {
+        if (rv.id) {
+          await deleteJournalVoucherAndSyncBanks(rv.id);
+        }
       }
-    }
 
-    await db.cheques.delete(ch.id);
-    await pushToCentralServer(false);
-    showToast(`چک شماره ${ch.chequeNumber} و اسناد مرتبط با آن حذف شد.`);
+      await db.cheques.delete(ch.id);
+      await pushToCentralServer(false);
+      showToast(`چک شماره ${ch.chequeNumber} و اسناد مرتبط با آن حذف شد.`);
+    } catch (err: any) {
+      showLockError(err?.message || 'خطا در حذف چک.');
+    }
   };
 
   const handleAddCheque = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isViewingClosedYear || isDateInClosedYear(new Date())) {
+      showLockError(
+        `سال مالی «${selectedFiscalYear?.title || ''}» بسته شده است و ثبت چک جدید در آن مجاز نیست.`
+      );
+      return;
+    }
     const amount = Math.round(Number(cAmount) || 0);
     if (!cNumber.trim() || amount <= 0) return;
 
@@ -485,19 +585,21 @@ export default function PersonsAndChequesTab({
     const daysOffset = Number(cDaysUntilDue) || 0;
     const dueDate = new Date(Date.now() + daysOffset * 86400000);
 
-    await db.cheques.add({
-      chequeNumber: cNumber.trim(),
-      type: cType,
-      amount,
-      issueDate: new Date(),
-      dueDate,
-      bankId: bank?.id,
-      bankName: bank?.bankName || 'بانک',
-      personId: person?.id,
-      personName: person?.name || 'شخص',
-      description: cDesc.trim() || 'ثبت چک در دفتر چک',
-      status: 'pending',
-    });
+    try {
+      await db.cheques.add({
+        chequeNumber: cNumber.trim(),
+        type: cType,
+        amount,
+        issueDate: new Date(),
+        dueDate,
+        bankId: bank?.id,
+        bankName: bank?.bankName || 'بانک',
+        personId: person?.id,
+        personName: person?.name || 'شخص',
+        description: cDesc.trim() || 'ثبت چک در دفتر چک',
+        status: 'pending',
+        fiscalYearId: selectedFiscalYear?.id,
+      });
 
     // Record automatic accounting entry for cheque issuance/receipt
     if (cType === 'issued') {
@@ -554,76 +656,96 @@ export default function PersonsAndChequesTab({
       });
     }
 
-    await pushToCentralServer(false);
-    setCNumber('');
-    setCAmount('');
-    setCDesc('');
-    showToast(`چک شماره ${cNumber.trim()} در دفتر چک ثبت و سند حسابداری آن صادر شد.`);
+      await pushToCentralServer(false);
+      setCNumber('');
+      setCAmount('');
+      setCDesc('');
+      showToast(`چک شماره ${cNumber.trim()} در دفتر چک ثبت و سند حسابداری آن صادر شد.`);
+    } catch (err: any) {
+      if (err instanceof FiscalYearLockedError) {
+        showLockError(err.message);
+      } else {
+        showLockError(err?.message || 'خطا در ثبت چک.');
+      }
+    }
   };
 
   const handleClearCheque = async (cheque: Cheque) => {
     if (!cheque.id) return;
-    await db.cheques.update(cheque.id, {
-      status: 'cleared',
-      clearedAt: new Date(),
-    });
-
-    if (cheque.type === 'issued') {
-      await recordJournalVoucher({
-        date: new Date(),
-        description: `پاس شدن چک پرداختی #${cheque.chequeNumber} از ${cheque.bankName}`,
-        type: 'auto_cheque',
-        bankId: cheque.bankId,
-        bankName: cheque.bankName,
-        lines: [
-          {
-            accountCode: '202',
-            accountName: 'اسناد پرداختنی (چک‌های صادره)',
-            personId: cheque.personId,
-            personName: cheque.personName,
-            debit: cheque.amount,
-            credit: 0,
-            description: `پاس شدن چک #${cheque.chequeNumber}`,
-          },
-          {
-            accountCode: '102',
-            accountName: 'موجودی بانک‌ها و کارتخوان‌ها',
-            debit: 0,
-            credit: cheque.amount,
-            description: `کسر از ${cheque.bankName}`,
-          },
-        ],
-      });
-    } else {
-      await recordJournalVoucher({
-        date: new Date(),
-        description: `وصول چک دریافتی #${cheque.chequeNumber} به ${cheque.bankName}`,
-        type: 'auto_cheque',
-        bankId: cheque.bankId,
-        bankName: cheque.bankName,
-        lines: [
-          {
-            accountCode: '102',
-            accountName: 'موجودی بانک‌ها و کارتخوان‌ها',
-            debit: cheque.amount,
-            credit: 0,
-            description: `واریز به ${cheque.bankName}`,
-          },
-          {
-            accountCode: '104',
-            accountName: 'اسناد دریافتنی (چک‌های مشتریان)',
-            personId: cheque.personId,
-            personName: cheque.personName,
-            debit: 0,
-            credit: cheque.amount,
-            description: `وصول چک #${cheque.chequeNumber}`,
-          },
-        ],
-      });
+    if (isViewingClosedYear || isDateInClosedYear(new Date())) {
+      showLockError('در نمای سال مالی بسته شده امکان پاس کردن چک وجود ندارد.');
+      return;
     }
 
-    await pushToCentralServer(false);
-    showToast(`چک شماره ${cheque.chequeNumber} پاس شد و از موجودی بانک کسر/به بانک واریز گردید.`);
+    try {
+      await db.cheques.update(cheque.id, {
+        status: 'cleared',
+        clearedAt: new Date(),
+      });
+
+      if (cheque.type === 'issued') {
+        await recordJournalVoucher({
+          date: new Date(),
+          description: `پاس شدن چک پرداختی #${cheque.chequeNumber} از ${cheque.bankName}`,
+          type: 'auto_cheque',
+          bankId: cheque.bankId,
+          bankName: cheque.bankName,
+          lines: [
+            {
+              accountCode: '202',
+              accountName: 'اسناد پرداختنی (چک‌های صادره)',
+              personId: cheque.personId,
+              personName: cheque.personName,
+              debit: cheque.amount,
+              credit: 0,
+              description: `پاس شدن چک #${cheque.chequeNumber}`,
+            },
+            {
+              accountCode: '102',
+              accountName: 'موجودی بانک‌ها و کارتخوان‌ها',
+              debit: 0,
+              credit: cheque.amount,
+              description: `کسر از ${cheque.bankName}`,
+            },
+          ],
+        });
+      } else {
+        await recordJournalVoucher({
+          date: new Date(),
+          description: `وصول چک دریافتی #${cheque.chequeNumber} به ${cheque.bankName}`,
+          type: 'auto_cheque',
+          bankId: cheque.bankId,
+          bankName: cheque.bankName,
+          lines: [
+            {
+              accountCode: '102',
+              accountName: 'موجودی بانک‌ها و کارتخوان‌ها',
+              debit: cheque.amount,
+              credit: 0,
+              description: `واریز به ${cheque.bankName}`,
+            },
+            {
+              accountCode: '104',
+              accountName: 'اسناد دریافتنی (چک‌های مشتریان)',
+              personId: cheque.personId,
+              personName: cheque.personName,
+              debit: 0,
+              credit: cheque.amount,
+              description: `وصول چک #${cheque.chequeNumber}`,
+            },
+          ],
+        });
+      }
+
+      await pushToCentralServer(false);
+      showToast(`چک شماره ${cheque.chequeNumber} پاس شد و از موجودی بانک کسر/به بانک واریز گردید.`);
+    } catch (err: any) {
+      if (err instanceof FiscalYearLockedError) {
+        showLockError(err.message);
+      } else {
+        showLockError(err?.message || 'خطا در پاس کردن چک.');
+      }
+    }
   };
 
   const roleBadgeLabel = (r: PersonRole) => {
@@ -663,6 +785,22 @@ export default function PersonsAndChequesTab({
           </button>
         </div>
       </div>
+
+      {isViewingClosedYear && (
+        <div className="p-3.5 bg-amber-50 border border-amber-300 text-amber-900 rounded-xl text-xs font-bold flex items-center gap-2">
+          <Lock size={16} className="shrink-0 text-amber-700" />
+          <span>
+            سال مالی «{selectedFiscalYear?.title}» بسته شده است. لیست اشخاص، کاردکس صورتحساب‌ها و چک‌های این سال در حالت فقط‌خواندنی نمایش داده می‌شوند.
+          </span>
+        </div>
+      )}
+
+      {lockError && (
+        <div className="p-3.5 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl text-xs font-bold flex items-center gap-2">
+          <AlertTriangle size={16} className="shrink-0" />
+          <span>{lockError}</span>
+        </div>
+      )}
 
       {feedback && (
         <div className="p-3.5 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl text-xs font-bold flex items-center gap-2">
@@ -841,10 +979,13 @@ export default function PersonsAndChequesTab({
 
             <button
               type="submit"
-              className="w-full py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 shadow-xs cursor-pointer"
+              disabled={isViewingClosedYear}
+              className="w-full py-2.5 bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 shadow-xs cursor-pointer"
             >
-              <Plus size={15} />
-              <span>ثبت شخص و صدور خودکار سند طلب</span>
+              {isViewingClosedYear ? <Lock size={15} /> : <Plus size={15} />}
+              <span>
+                {isViewingClosedYear ? 'قفل شده (سال مالی بسته)' : 'ثبت شخص و صدور خودکار سند طلب'}
+              </span>
             </button>
           </form>
 
@@ -976,20 +1117,24 @@ export default function PersonsAndChequesTab({
                         </td>
                         <td className="py-3 px-4 text-center">
                           <div className="flex items-center justify-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setQuickCreditPerson(p);
-                                setQuickTxMode('credit_accrual');
-                                setQuickTxAmount(p.monthlySalary || 0);
-                                setQuickTxDesc('');
-                              }}
-                              className="px-2 py-1.5 bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200 rounded-lg font-bold inline-flex items-center gap-1 text-[11px] cursor-pointer"
-                              title="ثبت سریع طلب (کارکرد/حقوق) یا پرداخت وجه"
-                            >
-                              <Wallet size={13} />
-                              <span>ثبت طلب / پرداخت</span>
-                            </button>
+                            {!isViewingClosedYear && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setQuickCreditPerson(p);
+                                    setQuickTxMode('credit_accrual');
+                                    setQuickTxAmount(p.monthlySalary || 0);
+                                    setQuickTxDesc('');
+                                  }}
+                                  className="px-2 py-1.5 bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200 rounded-lg font-bold inline-flex items-center gap-1 text-[11px] cursor-pointer"
+                                  title="ثبت سریع طلب (کارکرد/حقوق) یا پرداخت وجه"
+                                >
+                                  <Wallet size={13} />
+                                  <span>ثبت طلب / پرداخت</span>
+                                </button>
+                              </>
+                            )}
                             <button
                               type="button"
                               onClick={() => setSelectedPersonForLedger(p)}
@@ -999,22 +1144,26 @@ export default function PersonsAndChequesTab({
                               <FileText size={13} />
                               <span>صورتحساب</span>
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => setEditingPerson({ ...p })}
-                              className="p-1.5 text-slate-400 hover:text-blue-600 rounded-lg hover:bg-slate-100 cursor-pointer"
-                              title="ویرایش مشخصات و حقوق ماهیانه"
-                            >
-                              <Edit2 size={14} />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeletePerson(p)}
-                              className="p-1.5 text-slate-400 hover:text-rose-600 rounded-lg hover:bg-slate-100 cursor-pointer"
-                              title="حذف شخص"
-                            >
-                              <Trash2 size={14} />
-                            </button>
+                            {!isViewingClosedYear && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingPerson({ ...p })}
+                                  className="p-1.5 text-slate-400 hover:text-blue-600 rounded-lg hover:bg-slate-100 cursor-pointer"
+                                  title="ویرایش مشخصات و حقوق ماهیانه"
+                                >
+                                  <Edit2 size={14} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeletePerson(p)}
+                                  className="p-1.5 text-slate-400 hover:text-rose-600 rounded-lg hover:bg-slate-100 cursor-pointer"
+                                  title="حذف شخص"
+                                >
+                                  <Trash2 size={14} />
+                                </button>
+                              </>
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -1158,9 +1307,13 @@ export default function PersonsAndChequesTab({
 
             <button
               type="submit"
-              className="w-full py-2.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl font-bold text-xs shadow-xs cursor-pointer"
+              disabled={isViewingClosedYear}
+              className="w-full py-2.5 bg-amber-600 hover:bg-amber-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white rounded-xl font-bold text-xs shadow-xs cursor-pointer flex items-center justify-center gap-1.5"
             >
-              ثبت چک در دفتر چک و صدور سند
+              {isViewingClosedYear && <Lock size={14} />}
+              <span>
+                {isViewingClosedYear ? 'قفل شده (سال مالی بسته)' : 'ثبت چک در دفتر چک و صدور سند'}
+              </span>
             </button>
           </form>
 
@@ -1233,54 +1386,67 @@ export default function PersonsAndChequesTab({
                         <td className="py-3 px-3 text-center">
                           <div className="flex items-center justify-center gap-1.5">
                             {ch.status === 'pending' ? (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => handleClearCheque(ch)}
-                                  className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold text-[11px]"
-                                >
-                                  پاس کردن
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={async () => {
-                                    if (!ch.id) return;
-                                    if (confirm(`آیا از برگشت خوردن چک شماره ${ch.chequeNumber} اطمینان دارید؟`)) {
-                                      await db.cheques.update(ch.id, { status: 'bounced' });
-                                      // Record reversal / bounce journal entry
-                                      await recordJournalVoucher({
-                                        date: new Date(),
-                                        description: `برگشت خوردن چک #${ch.chequeNumber} (${ch.personName})`,
-                                        type: 'auto_cheque',
-                                        lines: [
-                                          {
-                                            accountCode: '103',
-                                            accountName: 'حساب‌های دریافتنی (مشتریان و نسیه)',
-                                            personId: ch.personId,
-                                            personName: ch.personName,
-                                            debit: ch.amount,
-                                            credit: 0,
-                                            description: `برگشت چک #${ch.chequeNumber}`,
-                                          },
-                                          {
-                                            accountCode: '104',
-                                            accountName: 'اسناد دریافتنی (چک‌های مشتریان)',
-                                            personId: ch.personId,
-                                            personName: ch.personName,
-                                            debit: 0,
-                                            credit: ch.amount,
-                                            description: `برگشت چک صیادی`,
-                                          },
-                                        ],
-                                      });
-                                      showToast(`چک شماره ${ch.chequeNumber} برگشت خورد و سند حسابداری آن صادر شد.`);
-                                    }
-                                  }}
-                                  className="px-2.5 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg font-bold text-[11px]"
-                                >
-                                  برگشت چک
-                                </button>
-                              </>
+                              isViewingClosedYear ? (
+                                <span className="text-slate-400 text-[11px] font-bold">در جریان</span>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleClearCheque(ch)}
+                                    className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold text-[11px]"
+                                  >
+                                    پاس کردن
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      if (!ch.id) return;
+                                      if (isViewingClosedYear || isDateInClosedYear(new Date())) {
+                                        showLockError('امکان ثبت برگشت چک در سال مالی بسته شده وجود ندارد.');
+                                        return;
+                                      }
+                                      if (confirm(`آیا از برگشت خوردن چک شماره ${ch.chequeNumber} اطمینان دارید؟`)) {
+                                        try {
+                                          await db.cheques.update(ch.id, { status: 'bounced' });
+                                          // Record reversal / bounce journal entry
+                                          await recordJournalVoucher({
+                                            date: new Date(),
+                                            description: `برگشت خوردن چک #${ch.chequeNumber} (${ch.personName})`,
+                                            type: 'auto_cheque',
+                                            lines: [
+                                              {
+                                                accountCode: '103',
+                                                accountName: 'حساب‌های دریافتنی (مشتریان و نسیه)',
+                                                personId: ch.personId,
+                                                personName: ch.personName,
+                                                debit: ch.amount,
+                                                credit: 0,
+                                                description: `برگشت چک #${ch.chequeNumber}`,
+                                              },
+                                              {
+                                                accountCode: '104',
+                                                accountName: 'اسناد دریافتنی (چک‌های مشتریان)',
+                                                personId: ch.personId,
+                                                personName: ch.personName,
+                                                debit: 0,
+                                                credit: ch.amount,
+                                                description: `برگشت چک صیادی`,
+                                              },
+                                            ],
+                                          });
+                                          await pushToCentralServer(false);
+                                          showToast(`چک شماره ${ch.chequeNumber} برگشت خورد و سند حسابداری آن صادر شد.`);
+                                        } catch (err: any) {
+                                          showLockError(err?.message || 'خطا در ثبت برگشت چک.');
+                                        }
+                                      }
+                                    }}
+                                    className="px-2.5 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg font-bold text-[11px]"
+                                  >
+                                    برگشت چک
+                                  </button>
+                                </>
+                              )
                             ) : ch.status === 'cleared' ? (
                               <span className="text-emerald-700 font-bold text-[11px]">✅ پاس شده</span>
                             ) : ch.status === 'bounced' ? (
@@ -1288,22 +1454,26 @@ export default function PersonsAndChequesTab({
                             ) : (
                               <span className="text-slate-400">لغو شده</span>
                             )}
-                            <button
-                              type="button"
-                              onClick={() => setEditingCheque({ ...ch })}
-                              className="p-1.5 text-slate-400 hover:text-blue-600 rounded-lg hover:bg-blue-50 cursor-pointer"
-                              title="ویرایش چک"
-                            >
-                              <Edit2 size={14} />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteCheque(ch)}
-                              className="p-1.5 text-slate-400 hover:text-rose-600 rounded-lg hover:bg-rose-50 cursor-pointer"
-                              title="حذف چک و سند حسابداری"
-                            >
-                              <Trash2 size={14} />
-                            </button>
+                            {!isViewingClosedYear && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingCheque({ ...ch })}
+                                  className="p-1.5 text-slate-400 hover:text-blue-600 rounded-lg hover:bg-blue-50 cursor-pointer"
+                                  title="ویرایش چک"
+                                >
+                                  <Edit2 size={14} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteCheque(ch)}
+                                  className="p-1.5 text-slate-400 hover:text-rose-600 rounded-lg hover:bg-rose-50 cursor-pointer"
+                                  title="حذف چک و سند حسابداری"
+                                >
+                                  <Trash2 size={14} />
+                                </button>
+                              </>
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -1942,7 +2112,7 @@ export default function PersonsAndChequesTab({
                         )}
                       </td>
                       <td className="py-2.5 px-3 text-center">
-                        {line.voucherId && (
+                        {line.voucherId && !isViewingClosedYear && !isDateInClosedYear(line.date) ? (
                           <button
                             type="button"
                             onClick={async () => {
@@ -1951,8 +2121,13 @@ export default function PersonsAndChequesTab({
                                   `آیا از حذف سند حسابداری #${line.voucherNumber} و اصلاح مانده اطمینان دارید؟`
                                 )
                               ) {
-                                await deleteJournalVoucherAndSyncBanks(line.voucherId!);
-                                showToast(`سند #${line.voucherNumber} حذف شد.`);
+                                try {
+                                  await deleteJournalVoucherAndSyncBanks(line.voucherId!);
+                                  await pushToCentralServer(false);
+                                  showToast(`سند #${line.voucherNumber} حذف شد.`);
+                                } catch (err: any) {
+                                  showLockError(err?.message || 'خطا در حذف سند.');
+                                }
                               }
                             }}
                             className="p-1.5 text-slate-400 hover:text-rose-600 rounded-lg hover:bg-rose-50 cursor-pointer"
@@ -1960,7 +2135,11 @@ export default function PersonsAndChequesTab({
                           >
                             <Trash2 size={14} />
                           </button>
-                        )}
+                        ) : line.voucherId ? (
+                          <span title="سال مالی بسته شده">
+                            <Lock size={13} className="inline text-slate-300" />
+                          </span>
+                        ) : null}
                       </td>
                     </tr>
                   ))}

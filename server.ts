@@ -17,6 +17,7 @@ import {
 import { db } from './src/db/index.ts';
 import { appUsers, settings } from './src/db/schema.ts';
 import {
+  ensurePostgresFiscalSchema,
   exportFullDatabaseFromPg,
   getDbMeta,
   rawResetDatabaseInPg,
@@ -473,6 +474,7 @@ function isAllowedOrigin(origin: string, reqHost?: string): boolean {
 }
 
 async function startServer() {
+  await ensurePostgresFiscalSchema();
   const app = express();
   const dataDir = path.resolve(__dirname, 'data');
 

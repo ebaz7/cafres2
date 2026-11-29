@@ -76,6 +76,7 @@ import {
   runServerAutoBackupCheck,
   SyncState,
 } from './lib/networkSync';
+import { FiscalYearProvider, useFiscalYear } from './lib/useFiscalYear';
 
 export type TabType =
   | 'pos'
@@ -96,10 +97,18 @@ const ALL_TABS_ORDER: TabType[] = [
   'settings',
 ];
 
-export default function App() {
+function AppContent() {
   const [activeTab, setActiveTab] = useState<TabType>('pos');
   const settings = useLiveQuery(() => db.settings.toCollection().first());
   const appUsers = useLiveQuery(() => db.appUsers.toArray()) || [];
+  const {
+    fiscalYears,
+    activeOpenYear,
+    selectedFiscalYear,
+    selectedFiscalYearId,
+    setSelectedFiscalYearId,
+    isViewingClosedYear,
+  } = useFiscalYear();
 
   const [currentUserId, setCurrentUserId] = useState<number | null>(() => {
     try {
@@ -950,6 +959,25 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {fiscalYears.length > 0 && (
+            <select
+              aria-label="انتخاب سال مالی"
+              value={selectedFiscalYearId ?? ''}
+              onChange={(e) => setSelectedFiscalYearId(Number(e.target.value))}
+              className={`min-h-[36px] max-w-[105px] px-1.5 py-1 rounded-lg text-[10px] font-extrabold border outline-hidden cursor-pointer ${
+                isViewingClosedYear
+                  ? 'bg-amber-50 border-amber-300 text-amber-900'
+                  : 'bg-slate-50 border-slate-200 text-slate-800'
+              }`}
+            >
+              {fiscalYears.map((fy) => (
+                <option key={fy.id} value={fy.id}>
+                  {fy.status === 'closed' || fy.isClosed ? `🔒 ${fy.title}` : fy.title}
+                </option>
+              ))}
+            </select>
+          )}
+
           <PWAInstallButton variant="compact" className="px-2 py-1 text-[10px]" />
 
           <button
@@ -1082,6 +1110,26 @@ export default function App() {
             <span>{isLicenseActivated ? 'لایسنس: فعال' : 'قفل لایسنس'}</span>
           </button>
 
+          {fiscalYears.length > 0 && (
+            <select
+              aria-label="انتخاب سال مالی"
+              title="سوییچ بین سال‌های مالی"
+              value={selectedFiscalYearId ?? ''}
+              onChange={(e) => setSelectedFiscalYearId(Number(e.target.value))}
+              className={`w-24 px-1.5 py-1 mt-1 rounded-xl text-[9.5px] font-extrabold border outline-hidden text-center cursor-pointer ${
+                isViewingClosedYear
+                  ? 'bg-amber-50 border-amber-300 text-amber-900'
+                  : 'bg-slate-50 border-slate-200 text-slate-800'
+              }`}
+            >
+              {fiscalYears.map((fy) => (
+                <option key={fy.id} value={fy.id}>
+                  {fy.status === 'closed' || fy.isClosed ? `🔒 ${fy.title}` : fy.title}
+                </option>
+              ))}
+            </select>
+          )}
+
           <div className="flex flex-col items-center gap-0.5 w-full mt-1">
             <NavButton
               tab="pos"
@@ -1117,6 +1165,25 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className="flex-1 min-w-0 max-w-full flex flex-col overflow-hidden">
+        {isViewingClosedYear && selectedFiscalYear && (
+          <div className="bg-amber-50 border-b border-amber-300 px-3 sm:px-5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0 z-20">
+            <div className="flex items-center gap-2 text-amber-950 font-extrabold">
+              <Lock size={14} className="text-amber-700 shrink-0" />
+              <span>
+                در حال مشاهده سال مالی بسته شده «{selectedFiscalYear.title}» — حالت فقط خواندنی (صدور فاکتور، سند و ویرایش در این سال قفل است)
+              </span>
+            </div>
+            {activeOpenYear?.id && (
+              <button
+                type="button"
+                onClick={() => setSelectedFiscalYearId(activeOpenYear.id!)}
+                className="min-h-[34px] px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px] cursor-pointer shrink-0 transition"
+              >
+                بازگشت به سال مالی جاری ({activeOpenYear.title})
+              </button>
+            )}
+          </div>
+        )}
         {activeTab === 'pos' && hasPermission('pos') && (
           <POSScreen
             key={`pos-${settings?.currencyUnit || 'toman'}`}
@@ -1339,5 +1406,13 @@ export default function App() {
         }}
       />
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <FiscalYearProvider>
+      <AppContent />
+    </FiscalYearProvider>
   );
 }

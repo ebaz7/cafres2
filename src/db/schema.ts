@@ -148,6 +148,34 @@ export const orders = pgTable('orders', {
   cardAmount: bigint('card_amount', { mode: 'number' }),
   personId: integer('person_id'),
   cogsAmount: bigint('cogs_amount', { mode: 'number' }),
+  fiscalYearId: integer('fiscal_year_id'),
+  updatedAt: timestamp('updated_at').defaultNow(),
+  updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull().default(1),
+});
+
+// 6b. Fiscal Years
+export const fiscalYears = pgTable('fiscal_years', {
+  id: serial('id').primaryKey(),
+  code: text('code').notNull(),
+  title: text('title').notNull(),
+  startDate: timestamp('start_date').notNull(),
+  endDate: timestamp('end_date').notNull(),
+  status: text('status').notNull().default('open'),
+  isClosed: boolean('is_closed').notNull().default(false),
+  closedAt: timestamp('closed_at'),
+  closingCutoffDate: timestamp('closing_cutoff_date'),
+  closedByName: text('closed_by_name'),
+  closingTempVoucherId: integer('closing_temp_voucher_id'),
+  closingTempVoucherNumber: integer('closing_temp_voucher_number'),
+  closingFinalVoucherId: integer('closing_final_voucher_id'),
+  closingFinalVoucherNumber: integer('closing_final_voucher_number'),
+  openingVoucherId: integer('opening_voucher_id'),
+  openingVoucherNumber: integer('opening_voucher_number'),
+  nextFiscalYearId: integer('next_fiscal_year_id'),
+  previousFiscalYearId: integer('previous_fiscal_year_id'),
+  closingSummary: jsonb('closing_summary').$type<Record<string, any> | null>(),
+  notes: text('notes'),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
   updatedAt: timestamp('updated_at').defaultNow(),
   updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull().default(1),
 });
@@ -216,6 +244,7 @@ export const journalVouchers = pgTable('journal_vouchers', {
   bankName: text('bank_name'),
   lines: jsonb('lines').$type<any[]>().notNull().default([]),
   totalAmount: bigint('total_amount', { mode: 'number' }).notNull().default(0),
+  fiscalYearId: integer('fiscal_year_id'),
   updatedAt: timestamp('updated_at').defaultNow(),
   updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull().default(1),
 });
@@ -235,6 +264,7 @@ export const cheques = pgTable('cheques', {
   description: text('description').notNull().default(''),
   status: text('status').notNull().default('pending'),
   clearedAt: timestamp('cleared_at'),
+  fiscalYearId: integer('fiscal_year_id'),
   updatedAt: timestamp('updated_at').defaultNow(),
   updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull().default(1),
 });
@@ -271,6 +301,7 @@ export const inventoryTransactions = pgTable('inventory_transactions', {
   paymentMethod: text('payment_method'),
   bankName: text('bank_name'),
   description: text('description').notNull().default(''),
+  fiscalYearId: integer('fiscal_year_id'),
   updatedAt: timestamp('updated_at').defaultNow(),
   updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull().default(1),
 });
@@ -303,6 +334,7 @@ export const kitchenProductions = pgTable('kitchen_productions', {
   totalLaborAndOverheadCost: bigint('total_labor_and_overhead_cost', { mode: 'number' }).notNull().default(0),
   totalBatchCost: bigint('total_batch_cost', { mode: 'number' }).notNull().default(0),
   notes: text('notes'),
+  fiscalYearId: integer('fiscal_year_id'),
   updatedAt: timestamp('updated_at').defaultNow(),
   updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull().default(1),
 });
@@ -323,6 +355,7 @@ export const cashClosures = pgTable('cash_closures', {
   totalCredit: bigint('total_credit', { mode: 'number' }).notNull().default(0),
   bankBreakdown: jsonb('bank_breakdown').$type<any[]>().notNull().default([]),
   notes: text('notes'),
+  fiscalYearId: integer('fiscal_year_id'),
   updatedAt: timestamp('updated_at').defaultNow(),
   updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull().default(1),
 });
