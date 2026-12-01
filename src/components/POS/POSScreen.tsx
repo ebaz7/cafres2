@@ -126,6 +126,7 @@ export default function POSScreen({
     isDateInClosedYear,
   } = useFiscalYear();
   const [checkoutLockError, setCheckoutLockError] = useState<string | null>(null);
+  const [isCheckingOut, setIsCheckingOut] = useState(false);
 
   const bankAccounts = useLiveQuery(() => db.bankAccounts.toArray()) || [];
   const allOrders = useLiveQuery(() => db.orders.toArray()) || [];
@@ -670,23 +671,23 @@ export default function POSScreen({
   const effectiveCanCheckout = canCheckout && !isViewingClosedYear;
 
   const handleCheckout = async () => {
-    if (!canCheckout) return;
-
-    if (isViewingClosedYear || isDateInClosedYear(new Date())) {
-      setCheckoutLockError(
-        isViewingClosedYear
-          ? `در نمای سال مالی بسته شده «${selectedFiscalYear?.title || ''}» امکان ثبت فاکتور جدید نیست. لطفاً به سال مالی جاری بازگردید.`
-          : 'تاریخ سیستم داخل یک سال مالی بسته شده قرار دارد و صدور فاکتور جدید مجاز نیست.'
-      );
-      setTimeout(() => setCheckoutLockError(null), 5000);
-      return;
-    }
-
-    if (settings?.requireCustomerPhone && !activeTab.customerPhone.trim()) {
-      return;
-    }
+    if (!canCheckout || isCheckingOut) return;
+    setIsCheckingOut(true);
 
     try {
+      if (isViewingClosedYear || isDateInClosedYear(new Date())) {
+        setCheckoutLockError(
+          isViewingClosedYear
+            ? `در نمای سال مالی بسته شده «${selectedFiscalYear?.title || ''}» امکان ثبت فاکتور نیست. لطفاً به سال مالی جاری بازگردید.`
+            : 'تاریخ سیستم داخل یک سال مالی بسته شده قرار دارد و صدور فاکتور جدید مجاز نیست.'
+        );
+        setTimeout(() => setCheckoutLockError(null), 5000);
+        return;
+      }
+
+      if (settings?.requireCustomerPhone && !activeTab.customerPhone.trim()) {
+        return;
+      }
       const phone = activeTab.customerPhone.trim();
       const name = activeTab.customerName?.trim() || '';
       const subscriptionCode = activeTab.customerSubscriptionCode?.trim() || '';
@@ -979,6 +980,9 @@ export default function POSScreen({
         discountValue: 0,
         taxEnabled: settings?.taxEnabled ?? false,
         cashAmount: 0,
+        selfServiceGuests: 0,
+        selfServiceHalfPriceGuests: 0,
+        selfServiceDrinkNote: '',
       });
       setShowCartOnMobile(false);
     } catch (err: any) {
@@ -987,6 +991,8 @@ export default function POSScreen({
         setCheckoutLockError(err.message);
         setTimeout(() => setCheckoutLockError(null), 5000);
       }
+    } finally {
+      setIsCheckingOut(false);
     }
   };
 
