@@ -22,7 +22,7 @@ import {
   Activity,
 } from 'lucide-react';
 import { db, AppSettings } from '../../lib/db';
-import { normalizePinCode } from '../../lib/utils';
+import { normalizePinCode, copyTextSafe } from '../../lib/utils';
 import {
   getNodeRole,
   setNodeRole,
@@ -133,13 +133,12 @@ export const NodeRoleManagerModal: React.FC<NodeRoleManagerModalProps> = ({
   if (!isOpen) return null;
 
   const handleCopy = (text: string) => {
-    try {
-      navigator.clipboard.writeText(text);
-      setCopiedUrl(true);
-      setTimeout(() => setCopiedUrl(false), 2500);
-    } catch {
-      // fallback
-    }
+    void copyTextSafe(text).then((ok) => {
+      if (ok) {
+        setCopiedUrl(true);
+        setTimeout(() => setCopiedUrl(false), 2500);
+      }
+    });
   };
 
   const handleSaveCustomPort = async () => {

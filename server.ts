@@ -537,7 +537,7 @@ async function startServer() {
       res.json({
         ok: true,
         restaurantName: s?.restaurantName || 'سیستم رستورانی و حسابداری آرکا',
-        requireLoginOnStart: Boolean(s?.requireLoginOnStart),
+        requireLoginOnStart: userRows.length > 0 || Boolean(s?.requireLoginOnStart ?? true),
         users: userRows.map((u) => ({
           id: u.id,
           username: u.username,
@@ -554,14 +554,14 @@ async function startServer() {
 
   app.post('/api/auth/terminal-session', async (_req, res) => {
     try {
-      const [settingsRows, userRows] = await Promise.all([
-        db.select().from(settings).orderBy(asc(settings.id)),
-        db.select().from(appUsers).where(eq(appUsers.isActive, true)).orderBy(asc(appUsers.id)),
-      ]);
-      const s = settingsRows[0];
-      const requirePin = Boolean(s?.requireLoginOnStart) && userRows.length > 0;
+      const userRows = await db
+        .select()
+        .from(appUsers)
+        .where(eq(appUsers.isActive, true))
+        .orderBy(asc(appUsers.id));
+      const requirePin = userRows.length > 0;
       if (requirePin) {
-        res.status(401).json({ ok: false, requirePin: true, error: 'احراز هویت با پین پرسنل فعال است.' });
+        res.status(401).json({ ok: false, requirePin: true, error: 'ورود با نام کاربری و رمز عبور الزامی است.' });
         return;
       }
 
@@ -611,16 +611,24 @@ async function startServer() {
         return;
       }
 
-      let targetUser =
-        userId !== undefined && userId !== null
-          ? activeRows.find((u) => u.id === Number(userId))
-          : undefined;
-      if (!targetUser && username) {
-        const cleanUname = String(username).trim().toLowerCase();
-        targetUser = activeRows.find((u) => (u.username || '').trim().toLowerCase() === cleanUname);
+      const cleanUname =
+        username !== undefined && username !== null ? String(username).trim().toLowerCase() : '';
+      let targetUser = cleanUname
+        ? activeRows.find((u) => (u.username || '').trim().toLowerCase() === cleanUname)
+        : undefined;
+      if (!cleanUname && userId !== undefined && userId !== null) {
+        targetUser = activeRows.find((u) => u.id === Number(userId));
+      } else if (
+        targetUser &&
+        userId !== undefined &&
+        userId !== null &&
+        Number.isFinite(Number(userId)) &&
+        targetUser.id !== Number(userId)
+      ) {
+        // Explicit username wins when user types username directly
       }
       if (!targetUser) {
-        res.status(401).json({ ok: false, error: 'کاربر انتخاب شده معتبر نیست.' });
+        res.status(401).json({ ok: false, error: 'نام کاربری یا کاربر انتخاب شده معتبر نیست.' });
         return;
       }
 

@@ -138,7 +138,7 @@ export default function CustomersScreen() {
   };
 
   return (
-    <div className="flex-1 overflow-y-auto p-3 sm:p-6 md:p-8 bg-slate-50">
+    <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-6 md:p-8 bg-slate-50">
       <div className="max-w-6xl mx-auto space-y-3.5 sm:space-y-6">
         {/* Header Section */}
         <div className="bg-white p-3.5 sm:p-6 rounded-2xl border border-slate-200 flex flex-col md:flex-row justify-between items-start md:items-center gap-3.5 md:gap-6">
