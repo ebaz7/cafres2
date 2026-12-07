@@ -1,5 +1,4 @@
 import { asc, count, eq, inArray, sql } from 'drizzle-orm';
-import { Pool } from 'pg';
 import { db } from './index.ts';
 import {
   accounts,
@@ -113,225 +112,54 @@ function getCanonicalKey(tableName: string, item: any): string {
   }
 }
 
-let _schemaEnsurePromise: Promise<void> | null = null;
-let _schemaVerifiedOnce = false;
-
-const REQUIRED_TABLE_DDLS: Array<{ table: string; ddl: string }> = [
-  {
-    table: 'fiscal_years',
-    ddl: `
-      CREATE TABLE IF NOT EXISTS "fiscal_years" (
-        "id" serial PRIMARY KEY,
-        "code" text NOT NULL,
-        "title" text NOT NULL,
-        "start_date" timestamp NOT NULL,
-        "end_date" timestamp NOT NULL,
-        "status" text NOT NULL DEFAULT 'open',
-        "is_closed" boolean NOT NULL DEFAULT false,
-        "closed_at" timestamp,
-        "closing_cutoff_date" timestamp,
-        "closed_by_name" text,
-        "closing_temp_voucher_id" integer,
-        "closing_temp_voucher_number" integer,
-        "closing_final_voucher_id" integer,
-        "closing_final_voucher_number" integer,
-        "opening_voucher_id" integer,
-        "opening_voucher_number" integer,
-        "next_fiscal_year_id" integer,
-        "previous_fiscal_year_id" integer,
-        "closing_summary" jsonb,
-        "notes" text,
-        "created_at" timestamp NOT NULL DEFAULT now(),
-        "updated_at" timestamp DEFAULT now(),
-        "updated_at_ms" bigint NOT NULL DEFAULT 1
+export async function ensurePostgresFiscalSchema(): Promise<void> {
+  try {
+    await db.execute(
+      sql.raw(`
+        CREATE TABLE IF NOT EXISTS "fiscal_years" (
+          "id" serial PRIMARY KEY,
+          "code" text NOT NULL,
+          "title" text NOT NULL,
+          "start_date" timestamp NOT NULL,
+          "end_date" timestamp NOT NULL,
+          "status" text NOT NULL DEFAULT 'open',
+          "is_closed" boolean NOT NULL DEFAULT false,
+          "closed_at" timestamp,
+          "closing_cutoff_date" timestamp,
+          "closed_by_name" text,
+          "closing_temp_voucher_id" integer,
+          "closing_temp_voucher_number" integer,
+          "closing_final_voucher_id" integer,
+          "closing_final_voucher_number" integer,
+          "opening_voucher_id" integer,
+          "opening_voucher_number" integer,
+          "next_fiscal_year_id" integer,
+          "previous_fiscal_year_id" integer,
+          "closing_summary" jsonb,
+          "notes" text,
+          "created_at" timestamp NOT NULL DEFAULT now(),
+          "updated_at" timestamp DEFAULT now(),
+          "updated_at_ms" bigint NOT NULL DEFAULT 1
+        );
+      `)
+    );
+    const tables = [
+      'orders',
+      'journal_vouchers',
+      'cheques',
+      'inventory_transactions',
+      'kitchen_productions',
+      'cash_closures',
+    ];
+    for (const tbl of tables) {
+      await db.execute(
+        sql.raw(`ALTER TABLE "${tbl}" ADD COLUMN IF NOT EXISTS "fiscal_year_id" integer;`)
       );
-    `,
-  },
-  {
-    table: 'sync_tombstones',
-    ddl: `
-      CREATE TABLE IF NOT EXISTS "sync_tombstones" (
-        "table_name" text NOT NULL,
-        "record_key" text NOT NULL,
-        "deleted_at_ms" bigint NOT NULL,
-        PRIMARY KEY ("table_name", "record_key")
-      );
-    `,
-  },
-  {
-    table: 'db_meta',
-    ddl: `
-      CREATE TABLE IF NOT EXISTS "db_meta" (
-        "key" text PRIMARY KEY,
-        "rev" integer NOT NULL DEFAULT 1,
-        "last_raw_reset_rev" integer NOT NULL DEFAULT 0,
-        "updated_at" timestamp DEFAULT now()
-      );
-    `,
-  },
-];
-
-const REQUIRED_COLUMNS: Array<{ table: string; column: string; typeSql: string }> = [
-  { table: 'orders', column: 'self_service_half_price_guests', typeSql: 'integer' },
-  { table: 'orders', column: 'self_service_half_price_unit_price', typeSql: 'bigint' },
-  { table: 'orders', column: 'cogs_amount', typeSql: 'bigint' },
-  { table: 'orders', column: 'fiscal_year_id', typeSql: 'integer' },
-  { table: 'orders', column: 'updated_at', typeSql: 'timestamp DEFAULT now()' },
-  { table: 'orders', column: 'updated_at_ms', typeSql: 'bigint NOT NULL DEFAULT 1' },
-  { table: 'journal_vouchers', column: 'salary_period_key', typeSql: 'text' },
-  { table: 'journal_vouchers', column: 'fiscal_year_id', typeSql: 'integer' },
-  { table: 'journal_vouchers', column: 'updated_at', typeSql: 'timestamp DEFAULT now()' },
-  { table: 'journal_vouchers', column: 'updated_at_ms', typeSql: 'bigint NOT NULL DEFAULT 1' },
-  { table: 'cheques', column: 'fiscal_year_id', typeSql: 'integer' },
-  { table: 'cheques', column: 'updated_at', typeSql: 'timestamp DEFAULT now()' },
-  { table: 'cheques', column: 'updated_at_ms', typeSql: 'bigint NOT NULL DEFAULT 1' },
-  { table: 'inventory_transactions', column: 'fiscal_year_id', typeSql: 'integer' },
-  { table: 'inventory_transactions', column: 'updated_at', typeSql: 'timestamp DEFAULT now()' },
-  { table: 'inventory_transactions', column: 'updated_at_ms', typeSql: 'bigint NOT NULL DEFAULT 1' },
-  { table: 'kitchen_productions', column: 'fiscal_year_id', typeSql: 'integer' },
-  { table: 'kitchen_productions', column: 'updated_at', typeSql: 'timestamp DEFAULT now()' },
-  { table: 'kitchen_productions', column: 'updated_at_ms', typeSql: 'bigint NOT NULL DEFAULT 1' },
-  { table: 'cash_closures', column: 'fiscal_year_id', typeSql: 'integer' },
-  { table: 'cash_closures', column: 'updated_at', typeSql: 'timestamp DEFAULT now()' },
-  { table: 'cash_closures', column: 'updated_at_ms', typeSql: 'bigint NOT NULL DEFAULT 1' },
-  { table: 'settings', column: 'quick_beverages', typeSql: 'jsonb' },
-  { table: 'settings', column: 'default_soda_price', typeSql: 'bigint NOT NULL DEFAULT 0' },
-  { table: 'settings', column: 'default_dough_price', typeSql: 'bigint NOT NULL DEFAULT 0' },
-  { table: 'settings', column: 'default_water_price', typeSql: 'bigint NOT NULL DEFAULT 0' },
-  { table: 'settings', column: 'default_delster_price', typeSql: 'bigint NOT NULL DEFAULT 0' },
-  { table: 'settings', column: 'terminal_role', typeSql: 'text' },
-  { table: 'settings', column: 'central_server_address', typeSql: 'text' },
-  { table: 'settings', column: 'require_login_on_start', typeSql: 'boolean NOT NULL DEFAULT true' },
-  { table: 'settings', column: 'auto_backup_before_update', typeSql: 'boolean NOT NULL DEFAULT true' },
-  { table: 'settings', column: 'hide_cost_price_from_kitchen', typeSql: 'boolean NOT NULL DEFAULT false' },
-  { table: 'settings', column: 'central_license_info', typeSql: 'jsonb' },
-  { table: 'settings', column: 'quick_beverages_currency_synced', typeSql: 'boolean DEFAULT true' },
-  { table: 'settings', column: 'is_default_seed', typeSql: 'boolean DEFAULT false' },
-  { table: 'persons', column: 'monthly_salary', typeSql: 'bigint DEFAULT 0' },
-  { table: 'persons', column: 'employment_start_date', typeSql: 'timestamp' },
-  { table: 'persons', column: 'accrue_current_month_immediately', typeSql: 'boolean DEFAULT true' },
-  { table: 'bank_accounts', column: 'has_cheque_book', typeSql: 'boolean DEFAULT false' },
-  { table: 'bank_accounts', column: 'cheque_book_series', typeSql: 'text' },
-  { table: 'bank_accounts', column: 'cheque_book_pages', typeSql: 'integer DEFAULT 50' },
-  { table: 'categories', column: 'is_default_seed', typeSql: 'boolean DEFAULT false' },
-  { table: 'menu_items', column: 'is_quick_beverage', typeSql: 'boolean DEFAULT false' },
-  { table: 'menu_items', column: 'is_default_seed', typeSql: 'boolean DEFAULT false' },
-  { table: 'accounts', column: 'is_default_seed', typeSql: 'boolean DEFAULT false' },
-  { table: 'app_users', column: 'is_default_seed', typeSql: 'boolean DEFAULT false' },
-];
-
-function isPgMissingColumnOrTableError(err: any): boolean {
-  const code = err?.code || err?.cause?.code;
-  if (code === '42703' || code === '42P01') return true;
-  const msg = String(err?.cause?.message || err?.message || '');
-  return msg.includes('does not exist');
-}
-
-async function runDdlWithOptionalAdminFallback(statements: string[]): Promise<void> {
-  if (statements.length === 0) return;
-  const adminStatements: string[] = [];
-
-  for (const stmt of statements) {
-    try {
-      await db.execute(sql.raw(stmt));
-    } catch (err: any) {
-      const code = err?.code || err?.cause?.code;
-      if (code === '42501') {
-        adminStatements.push(stmt);
-      } else {
-        console.warn('DDL statement warning:', stmt.trim().split('\n')[0], err?.cause?.message || err?.message);
-      }
     }
+    await ensureDefaultFiscalYearAndAccountsInPg(db);
+  } catch (error) {
+    console.warn('ensurePostgresFiscalSchema warning:', error);
   }
-
-  if (
-    adminStatements.length > 0 &&
-    process.env.SQL_HOST &&
-    process.env.SQL_DB_NAME &&
-    process.env.SQL_ADMIN_USER &&
-    process.env.SQL_ADMIN_PASSWORD
-  ) {
-    const adminPool = new Pool({
-      host: process.env.SQL_HOST,
-      user: process.env.SQL_ADMIN_USER,
-      password: process.env.SQL_ADMIN_PASSWORD,
-      database: process.env.SQL_DB_NAME,
-      max: 2,
-      connectionTimeoutMillis: 10000,
-    });
-    try {
-      for (const stmt of adminStatements) {
-        try {
-          await adminPool.query(stmt);
-        } catch (err: any) {
-          console.warn('Admin DDL statement warning:', stmt.trim().split('\n')[0], err?.message);
-        }
-      }
-    } finally {
-      await adminPool.end().catch(() => {});
-    }
-  }
-}
-
-export async function ensurePostgresFiscalSchema(forceRefresh: boolean = false): Promise<void> {
-  if (_schemaVerifiedOnce && !forceRefresh) return;
-  if (_schemaEnsurePromise && !forceRefresh) {
-    return _schemaEnsurePromise;
-  }
-
-  const run = (async () => {
-    try {
-      // Inspect existing tables & columns first so restricted SQL_USER never fails unnecessarily on ALTER TABLE ownership
-      const colsRes = await db.execute(
-        sql.raw(
-          `SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public'`
-        )
-      );
-      const rows: Array<{ table_name?: string; column_name?: string }> = Array.isArray((colsRes as any)?.rows)
-        ? (colsRes as any).rows
-        : Array.isArray(colsRes)
-        ? (colsRes as any)
-        : [];
-
-      const existingColsByTable = new Map<string, Set<string>>();
-      for (const r of rows) {
-        if (!r?.table_name || !r?.column_name) continue;
-        let set = existingColsByTable.get(r.table_name);
-        if (!set) {
-          set = new Set<string>();
-          existingColsByTable.set(r.table_name, set);
-        }
-        set.add(r.column_name);
-      }
-
-      const ddlStatements: string[] = [];
-      for (const tbl of REQUIRED_TABLE_DDLS) {
-        if (!existingColsByTable.has(tbl.table)) {
-          ddlStatements.push(tbl.ddl);
-        }
-      }
-      for (const col of REQUIRED_COLUMNS) {
-        const tblCols = existingColsByTable.get(col.table);
-        if (tblCols && !tblCols.has(col.column)) {
-          ddlStatements.push(`ALTER TABLE "${col.table}" ADD COLUMN IF NOT EXISTS "${col.column}" ${col.typeSql};`);
-        }
-      }
-
-      if (ddlStatements.length > 0) {
-        await runDdlWithOptionalAdminFallback(ddlStatements);
-      }
-
-      await ensureDefaultFiscalYearAndAccountsInPg(db);
-      _schemaVerifiedOnce = true;
-    } catch (error) {
-      console.warn('ensurePostgresFiscalSchema warning:', error);
-    } finally {
-      _schemaEnsurePromise = null;
-    }
-  })();
-
-  _schemaEnsurePromise = run;
-  return run;
 }
 
 /**
@@ -409,44 +237,8 @@ export async function getDbMeta() {
   }
 }
 
-async function queryAllTablesForExport() {
-  return Promise.all([
-    getDbMeta(),
-    db.select().from(settings).orderBy(asc(settings.id)),
-    db.select().from(appUsers).orderBy(asc(appUsers.id)),
-    db.select().from(categories).orderBy(asc(categories.id)),
-    db.select().from(menuItems).orderBy(asc(menuItems.id)),
-    db.select().from(customers).orderBy(asc(customers.id)),
-    db.select().from(orders).orderBy(asc(orders.invoiceNumber)),
-    db.select().from(accounts).orderBy(asc(accounts.code)),
-    db.select().from(bankAccounts).orderBy(asc(bankAccounts.id)),
-    db.select().from(persons).orderBy(asc(persons.id)),
-    db.select().from(journalVouchers).orderBy(asc(journalVouchers.voucherNumber)),
-    db.select().from(cheques).orderBy(asc(cheques.id)),
-    db.select().from(rawMaterials).orderBy(asc(rawMaterials.id)),
-    db.select().from(inventoryTransactions).orderBy(asc(inventoryTransactions.id)),
-    db.select().from(productionRecipes).orderBy(asc(productionRecipes.id)),
-    db.select().from(kitchenProductions).orderBy(asc(kitchenProductions.id)),
-    db.select().from(cashClosures).orderBy(asc(cashClosures.id)),
-    db.select().from(fiscalYears).orderBy(asc(fiscalYears.startDate)),
-    db.select().from(syncTombstones),
-  ]);
-}
-
 export async function exportFullDatabaseFromPg() {
   try {
-    let queryResult;
-    try {
-      queryResult = await queryAllTablesForExport();
-    } catch (err) {
-      if (isPgMissingColumnOrTableError(err)) {
-        await ensurePostgresFiscalSchema(true);
-        queryResult = await queryAllTablesForExport();
-      } else {
-        throw err;
-      }
-    }
-
     const [
       meta,
       settingsRows,
@@ -467,7 +259,27 @@ export async function exportFullDatabaseFromPg() {
       closuresRows,
       fiscalYearRows,
       tombstoneRows,
-    ] = queryResult;
+    ] = await Promise.all([
+      getDbMeta(),
+      db.select().from(settings).orderBy(asc(settings.id)),
+      db.select().from(appUsers).orderBy(asc(appUsers.id)),
+      db.select().from(categories).orderBy(asc(categories.id)),
+      db.select().from(menuItems).orderBy(asc(menuItems.id)),
+      db.select().from(customers).orderBy(asc(customers.id)),
+      db.select().from(orders).orderBy(asc(orders.invoiceNumber)),
+      db.select().from(accounts).orderBy(asc(accounts.code)),
+      db.select().from(bankAccounts).orderBy(asc(bankAccounts.id)),
+      db.select().from(persons).orderBy(asc(persons.id)),
+      db.select().from(journalVouchers).orderBy(asc(journalVouchers.voucherNumber)),
+      db.select().from(cheques).orderBy(asc(cheques.id)),
+      db.select().from(rawMaterials).orderBy(asc(rawMaterials.id)),
+      db.select().from(inventoryTransactions).orderBy(asc(inventoryTransactions.id)),
+      db.select().from(productionRecipes).orderBy(asc(productionRecipes.id)),
+      db.select().from(kitchenProductions).orderBy(asc(kitchenProductions.id)),
+      db.select().from(cashClosures).orderBy(asc(cashClosures.id)),
+      db.select().from(fiscalYears).orderBy(asc(fiscalYears.startDate)),
+      db.select().from(syncTombstones),
+    ]);
 
     const deletedRecordsV3: Record<string, Record<string, number>> = {};
     for (const t of tombstoneRows) {
@@ -858,40 +670,18 @@ async function applySnapshotUpsertInTx(
       }
     }
 
-    // Apply deletions for all tombstoned tables (NEVER delete records in closed fiscal years or last active admin)
+    // Apply order & voucher deletions if tombstoned (NEVER delete records in closed fiscal years)
     const allTombstones = await tx.select().from(syncTombstones);
-    const tbByTable = new Map<string, Map<string, number>>();
+    const delOrderNums = new Set<number>();
+    const delVoucherNums = new Set<number>();
     for (const tb of allTombstones) {
-      let tMap = tbByTable.get(tb.tableName);
-      if (!tMap) {
-        tMap = new Map<string, number>();
-        tbByTable.set(tb.tableName, tMap);
-      }
-      const prev = tMap.get(tb.recordKey) || 0;
-      if (tb.deletedAtMs > prev) {
-        tMap.set(tb.recordKey, tb.deletedAtMs);
+      if (tb.tableName === 'orders' && /^\d+$/.test(tb.recordKey)) {
+        delOrderNums.add(Number(tb.recordKey));
+      } else if (tb.tableName === 'journalVouchers' && /^\d+$/.test(tb.recordKey)) {
+        delVoucherNums.add(Number(tb.recordKey));
       }
     }
-
-    const shouldDeleteByTombstone = (
-      tableName: string,
-      keys: (string | number | null | undefined)[],
-      updatedAtMs: number
-    ): boolean => {
-      const tMap = tbByTable.get(tableName);
-      if (!tMap || tMap.size === 0) return false;
-      let maxDel = 0;
-      for (const rawKey of keys) {
-        if (rawKey === undefined || rawKey === null || rawKey === '') continue;
-        const ts = tMap.get(String(rawKey)) || 0;
-        if (ts > maxDel) maxDel = ts;
-      }
-      if (maxDel <= 0) return false;
-      if (updatedAtMs <= 1) return maxDel > 1700000000000;
-      return maxDel >= updatedAtMs;
-    };
-
-    if (tbByTable.has('orders')) {
+    if (delOrderNums.size > 0) {
       const existingOrders = await tx
         .select({
           id: orders.id,
@@ -900,16 +690,19 @@ async function applySnapshotUpsertInTx(
           fiscalYearId: orders.fiscalYearId,
           updatedAtMs: orders.updatedAtMs,
         })
-        .from(orders);
+        .from(orders)
+        .where(inArray(orders.invoiceNumber, Array.from(delOrderNums)));
       for (const eo of existingOrders) {
         if (isTargetInClosedFy(eo.createdAt, eo.fiscalYearId)) continue;
-        if (shouldDeleteByTombstone('orders', [String(eo.invoiceNumber), `id:${eo.id}`], eo.updatedAtMs)) {
+        const tb = allTombstones.find(
+          (t) => t.tableName === 'orders' && t.recordKey === String(eo.invoiceNumber)
+        );
+        if (tb && tb.deletedAtMs >= eo.updatedAtMs) {
           await tx.delete(orders).where(eq(orders.id, eo.id));
         }
       }
     }
-
-    if (tbByTable.has('journalVouchers')) {
+    if (delVoucherNums.size > 0) {
       const existingVouchers = await tx
         .select({
           id: journalVouchers.id,
@@ -918,159 +711,15 @@ async function applySnapshotUpsertInTx(
           fiscalYearId: journalVouchers.fiscalYearId,
           updatedAtMs: journalVouchers.updatedAtMs,
         })
-        .from(journalVouchers);
+        .from(journalVouchers)
+        .where(inArray(journalVouchers.voucherNumber, Array.from(delVoucherNums)));
       for (const ev of existingVouchers) {
         if (isTargetInClosedFy(ev.date, ev.fiscalYearId)) continue;
-        if (shouldDeleteByTombstone('journalVouchers', [String(ev.voucherNumber), `id:${ev.id}`], ev.updatedAtMs)) {
+        const tb = allTombstones.find(
+          (t) => t.tableName === 'journalVouchers' && t.recordKey === String(ev.voucherNumber)
+        );
+        if (tb && tb.deletedAtMs >= ev.updatedAtMs) {
           await tx.delete(journalVouchers).where(eq(journalVouchers.id, ev.id));
-        }
-      }
-    }
-
-    if (tbByTable.has('inventoryTransactions')) {
-      const exInv = await tx
-        .select({
-          id: inventoryTransactions.id,
-          date: inventoryTransactions.date,
-          fiscalYearId: inventoryTransactions.fiscalYearId,
-          updatedAtMs: inventoryTransactions.updatedAtMs,
-        })
-        .from(inventoryTransactions);
-      for (const r of exInv) {
-        if (isTargetInClosedFy(r.date, r.fiscalYearId)) continue;
-        if (shouldDeleteByTombstone('inventoryTransactions', [`id:${r.id}`, String(r.id)], r.updatedAtMs)) {
-          await tx.delete(inventoryTransactions).where(eq(inventoryTransactions.id, r.id));
-        }
-      }
-    }
-
-    if (tbByTable.has('kitchenProductions')) {
-      const exKpRows = await tx
-        .select({
-          id: kitchenProductions.id,
-          batchNumber: kitchenProductions.batchNumber,
-          createdAt: kitchenProductions.createdAt,
-          fiscalYearId: kitchenProductions.fiscalYearId,
-          updatedAtMs: kitchenProductions.updatedAtMs,
-        })
-        .from(kitchenProductions);
-      for (const r of exKpRows) {
-        if (isTargetInClosedFy(r.createdAt, r.fiscalYearId)) continue;
-        if (shouldDeleteByTombstone('kitchenProductions', [`id:${r.id}`, String(r.id), String(r.batchNumber)], r.updatedAtMs)) {
-          await tx.delete(kitchenProductions).where(eq(kitchenProductions.id, r.id));
-        }
-      }
-    }
-
-    if (tbByTable.has('cashClosures')) {
-      const exCcRows = await tx
-        .select({
-          id: cashClosures.id,
-          dateLabel: cashClosures.dateLabel,
-          closedAt: cashClosures.closedAt,
-          fiscalYearId: cashClosures.fiscalYearId,
-          updatedAtMs: cashClosures.updatedAtMs,
-        })
-        .from(cashClosures);
-      for (const r of exCcRows) {
-        if (isTargetInClosedFy(r.closedAt, r.fiscalYearId)) continue;
-        if (shouldDeleteByTombstone('cashClosures', [`id:${r.id}`, String(r.id), r.dateLabel], r.updatedAtMs)) {
-          await tx.delete(cashClosures).where(eq(cashClosures.id, r.id));
-        }
-      }
-    }
-
-    if (tbByTable.has('cheques')) {
-      const exChRows = await tx
-        .select({
-          id: cheques.id,
-          chequeNumber: cheques.chequeNumber,
-          issueDate: cheques.issueDate,
-          fiscalYearId: cheques.fiscalYearId,
-          updatedAtMs: cheques.updatedAtMs,
-        })
-        .from(cheques);
-      for (const r of exChRows) {
-        if (isTargetInClosedFy(r.issueDate, r.fiscalYearId)) continue;
-        if (shouldDeleteByTombstone('cheques', [`id:${r.id}`, String(r.id), r.chequeNumber], r.updatedAtMs)) {
-          await tx.delete(cheques).where(eq(cheques.id, r.id));
-        }
-      }
-    }
-
-    if (tbByTable.has('categories')) {
-      const exCatRows = await tx.select({ id: categories.id, name: categories.name, updatedAtMs: categories.updatedAtMs }).from(categories);
-      for (const r of exCatRows) {
-        if (shouldDeleteByTombstone('categories', [`id:${r.id}`, String(r.id), `name:${r.name}`], r.updatedAtMs)) {
-          await tx.delete(categories).where(eq(categories.id, r.id));
-        }
-      }
-    }
-
-    if (tbByTable.has('menuItems')) {
-      const exMenuRows = await tx.select({ id: menuItems.id, name: menuItems.name, updatedAtMs: menuItems.updatedAtMs }).from(menuItems);
-      for (const r of exMenuRows) {
-        if (shouldDeleteByTombstone('menuItems', [`id:${r.id}`, String(r.id), `name:${r.name}`], r.updatedAtMs)) {
-          await tx.delete(menuItems).where(eq(menuItems.id, r.id));
-        }
-      }
-    }
-
-    if (tbByTable.has('customers')) {
-      const exCustRows = await tx.select({ id: customers.id, phone: customers.phone, name: customers.name, updatedAtMs: customers.updatedAtMs }).from(customers);
-      for (const r of exCustRows) {
-        if (shouldDeleteByTombstone('customers', [`id:${r.id}`, String(r.id), r.phone, `name:${r.name}`], r.updatedAtMs)) {
-          await tx.delete(customers).where(eq(customers.id, r.id));
-        }
-      }
-    }
-
-    if (tbByTable.has('bankAccounts')) {
-      const exBankRows = await tx.select({ id: bankAccounts.id, bankName: bankAccounts.bankName, updatedAtMs: bankAccounts.updatedAtMs }).from(bankAccounts);
-      for (const r of exBankRows) {
-        if (shouldDeleteByTombstone('bankAccounts', [`id:${r.id}`, String(r.id), `bank:${r.bankName}`], r.updatedAtMs)) {
-          await tx.delete(bankAccounts).where(eq(bankAccounts.id, r.id));
-        }
-      }
-    }
-
-    if (tbByTable.has('persons')) {
-      const exPersonRows = await tx.select({ id: persons.id, name: persons.name, role: persons.role, updatedAtMs: persons.updatedAtMs }).from(persons);
-      for (const r of exPersonRows) {
-        if (shouldDeleteByTombstone('persons', [`id:${r.id}`, String(r.id), `name:${r.name}`, `${r.name}_${r.role}`], r.updatedAtMs)) {
-          await tx.delete(persons).where(eq(persons.id, r.id));
-        }
-      }
-    }
-
-    if (tbByTable.has('rawMaterials')) {
-      const exMatRows = await tx.select({ id: rawMaterials.id, name: rawMaterials.name, updatedAtMs: rawMaterials.updatedAtMs }).from(rawMaterials);
-      for (const r of exMatRows) {
-        if (shouldDeleteByTombstone('rawMaterials', [`id:${r.id}`, String(r.id), `name:${r.name}`], r.updatedAtMs)) {
-          await tx.delete(rawMaterials).where(eq(rawMaterials.id, r.id));
-        }
-      }
-    }
-
-    if (tbByTable.has('productionRecipes')) {
-      const exRecRows = await tx.select({ id: productionRecipes.id, menuItemId: productionRecipes.menuItemId, menuItemName: productionRecipes.menuItemName, updatedAtMs: productionRecipes.updatedAtMs }).from(productionRecipes);
-      for (const r of exRecRows) {
-        if (shouldDeleteByTombstone('productionRecipes', [`id:${r.id}`, String(r.id), String(r.menuItemId), `name:${r.menuItemName}`], r.updatedAtMs)) {
-          await tx.delete(productionRecipes).where(eq(productionRecipes.id, r.id));
-        }
-      }
-    }
-
-    if (tbByTable.has('appUsers')) {
-      const exUserRows = await tx.select({ id: appUsers.id, username: appUsers.username, isAdmin: appUsers.isAdmin, isActive: appUsers.isActive, updatedAtMs: appUsers.updatedAtMs }).from(appUsers);
-      let activeAdminCount = exUserRows.filter((u) => u.isAdmin && u.isActive !== false).length;
-      for (const r of exUserRows) {
-        if (shouldDeleteByTombstone('appUsers', [`id:${r.id}`, String(r.id), r.username], r.updatedAtMs)) {
-          if (r.isAdmin && r.isActive !== false && activeAdminCount <= 1) {
-            continue;
-          }
-          await tx.delete(appUsers).where(eq(appUsers.id, r.id));
-          if (r.isAdmin && r.isActive !== false) activeAdminCount -= 1;
         }
       }
     }
@@ -1190,7 +839,7 @@ async function applySnapshotUpsertInTx(
           lastAutoBackupAt: sanitizePersianText(s.lastAutoBackupAt ?? ex?.lastAutoBackupAt) || null,
           lastAutoBackupStatus: sanitizePersianText(s.lastAutoBackupStatus ?? ex?.lastAutoBackupStatus) || null,
           isRawInitialized: Boolean(s.isRawInitialized ?? ex?.isRawInitialized ?? false),
-          requireLoginOnStart: Boolean(s.requireLoginOnStart ?? ex?.requireLoginOnStart ?? true),
+          requireLoginOnStart: Boolean(s.requireLoginOnStart ?? ex?.requireLoginOnStart ?? false),
           autoBackupBeforeUpdate: Boolean(s.autoBackupBeforeUpdate ?? ex?.autoBackupBeforeUpdate ?? true),
           hideCostPriceFromKitchen: Boolean(s.hideCostPriceFromKitchen ?? ex?.hideCostPriceFromKitchen ?? false),
           centralLicenseInfo: s.centralLicenseInfo ?? ex?.centralLicenseInfo ?? null,
@@ -1693,7 +1342,7 @@ async function applySnapshotUpsertInTx(
     }
   }
 
-  // 14. Inventory Transactions (upsert by existing id or composite signature)
+  // 14. Inventory Transactions (dedupe by composite signature or existing id)
   if (Array.isArray(data.inventoryTransactions) && data.inventoryTransactions.length > 0) {
     const exTxs = await tx
       .select({
@@ -1703,12 +1352,9 @@ async function applySnapshotUpsertInTx(
         type: inventoryTransactions.type,
         quantity: inventoryTransactions.quantity,
         description: inventoryTransactions.description,
-        fiscalYearId: inventoryTransactions.fiscalYearId,
-        updatedAtMs: inventoryTransactions.updatedAtMs,
       })
       .from(inventoryTransactions);
 
-    const exById = new Map(exTxs.map((t) => [t.id, t]));
     const existingSig = new Set(
       exTxs.map(
         (t) => `${t.materialId}|${new Date(t.date).toISOString()}|${t.type}|${t.quantity}|${t.description}`
@@ -1724,11 +1370,11 @@ async function applySnapshotUpsertInTx(
       const qty = toFloatZero(t.quantity);
       const type = String(t.type || 'out_sale_bom');
       const sig = `${matId}|${d.toISOString()}|${type}|${qty}|${desc}`;
-      const incMs = extractUpdatedAtMs(t);
+      if (existingSig.has(sig)) continue;
       const txFyId = toIntOrNull(t.fiscalYearId);
-      const matchById = t.id ? exById.get(Number(t.id)) : undefined;
-
-      const values = {
+      if (isTargetInClosedFy(d, txFyId)) continue;
+      existingSig.add(sig);
+      toInsert.push({
         materialId: matId,
         materialName: sanitizePersianText(t.materialName) || 'کالا',
         unit: sanitizePersianText(t.unit) || 'عدد',
@@ -1746,26 +1392,8 @@ async function applySnapshotUpsertInTx(
         description: desc,
         fiscalYearId: txFyId,
         updatedAt: toDateOrNow(t.updatedAt || d),
-        updatedAtMs: incMs,
-      };
-
-      if (matchById) {
-        if (
-          isTargetInClosedFy(matchById.date, matchById.fiscalYearId) ||
-          isTargetInClosedFy(d, txFyId)
-        ) {
-          continue;
-        }
-        if (incMs >= matchById.updatedAtMs) {
-          await tx.update(inventoryTransactions).set(values).where(eq(inventoryTransactions.id, matchById.id));
-        }
-        continue;
-      }
-
-      if (existingSig.has(sig)) continue;
-      if (isTargetInClosedFy(d, txFyId)) continue;
-      existingSig.add(sig);
-      toInsert.push(values);
+        updatedAtMs: extractUpdatedAtMs(t),
+      });
     }
 
     for (let i = 0; i < toInsert.length; i += 250) {
@@ -1946,15 +1574,6 @@ export async function syncDatabaseIntoPg(incomingData: any, clientRev: number = 
         (Array.isArray(incomingData.bankAccounts) && incomingData.bankAccounts.length > 0) ||
         (Array.isArray(incomingData.cashClosures) && incomingData.cashClosures.length > 0) ||
         (Array.isArray(incomingData.appUsers) && incomingData.appUsers.length > 0) ||
-        (Array.isArray(incomingData.customers) && incomingData.customers.length > 0) ||
-        (Array.isArray(incomingData.persons) && incomingData.persons.length > 0) ||
-        (Array.isArray(incomingData.rawMaterials) && incomingData.rawMaterials.length > 0) ||
-        (Array.isArray(incomingData.inventoryTransactions) && incomingData.inventoryTransactions.length > 0) ||
-        (Array.isArray(incomingData.productionRecipes) && incomingData.productionRecipes.length > 0) ||
-        (Array.isArray(incomingData.kitchenProductions) && incomingData.kitchenProductions.length > 0) ||
-        (Array.isArray(incomingData.cheques) && incomingData.cheques.length > 0) ||
-        (Array.isArray(incomingData.fiscalYears) && incomingData.fiscalYears.length > 0) ||
-        (Array.isArray(incomingData.accounts) && incomingData.accounts.length > 0) ||
         (incomingData.deletedRecordsV3 && Object.keys(incomingData.deletedRecordsV3).length > 0));
 
     if (serverHasData && !hasIncoming) {

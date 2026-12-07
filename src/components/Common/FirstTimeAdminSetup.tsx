@@ -9,14 +9,13 @@ import {
   AlertCircle,
   Sparkles,
 } from 'lucide-react';
-import { db, ALL_PERMISSIONS, AppSettings, AppUser } from '../../lib/db';
+import { db, ALL_PERMISSIONS, AppSettings } from '../../lib/db';
 import { setGlobalCurrencyUnit, normalizePinCode } from '../../lib/utils';
 import { pushToCentralServer } from '../../lib/networkSync';
-import { loginWithStaffPin } from '../../lib/authSession';
 
 interface Props {
   settings?: AppSettings;
-  onCompleted: (adminUserId: number, adminUser?: AppUser) => void;
+  onCompleted: (adminUserId: number) => void;
 }
 
 export default function FirstTimeAdminSetup({ settings, onCompleted }: Props) {
@@ -59,9 +58,9 @@ export default function FirstTimeAdminSetup({ settings, onCompleted }: Props) {
 
     setIsSubmitting(true);
     try {
-      const cleanUsername = username.trim().toLowerCase();
-      const createdAdminObj: AppUser = {
-        username: cleanUsername,
+      // 1. Create first administrator user with 100% permissions
+      const newUserId = (await db.appUsers.add({
+        username: username.trim().toLowerCase(),
         fullName: fullName.trim(),
         pin: cleanPin,
         roleLabel: 'مدیر کل سیستم',
@@ -69,14 +68,9 @@ export default function FirstTimeAdminSetup({ settings, onCompleted }: Props) {
         permissions: [...ALL_PERMISSIONS],
         isActive: true,
         createdAt: new Date(),
-      };
-      // 1. Create first administrator user with 100% permissions
-      const newUserId = (await db.appUsers.add({
-        ...createdAdminObj,
         _isDefaultSeed: false,
         _updatedAtMs: Date.now(),
       } as any)) as number;
-      createdAdminObj.id = newUserId;
 
       // 2. Set currency unit globally
       setGlobalCurrencyUnit(currencyUnit);
@@ -86,7 +80,6 @@ export default function FirstTimeAdminSetup({ settings, onCompleted }: Props) {
       const updates: Partial<AppSettings> = {
         currencyUnit,
         isRawInitialized: true, // system is 100% raw without sample data
-        requireLoginOnStart: true,
         selfServicePricePerPerson: 0,
         selfServiceTitle: '',
         defaultInvoiceMode: 'self_service',
@@ -122,30 +115,28 @@ export default function FirstTimeAdminSetup({ settings, onCompleted }: Props) {
           baleBotToken: '',
           baleChatId: '',
           isRawInitialized: true,
-          requireLoginOnStart: true,
+          requireLoginOnStart: false,
           autoBackupBeforeUpdate: true,
           hideCostPriceFromKitchen: false,
         });
       }
 
-      // 4. Purge any stale stored session ID so closing app always logs out cleanly
+      // 4. Save session storage
       try {
-        window.sessionStorage.removeItem('arka_active_user_id');
-        window.localStorage.removeItem('arka_active_user_id');
+        window.sessionStorage.setItem('arka_active_user_id', String(newUserId));
         window.localStorage.removeItem('arka_raw_mode');
       } catch {
         // ignore storage errors
       }
 
-      // 5. Push to central server and acquire authenticated staff session token
+      // 5. Notify central server
       try {
-        await pushToCentralServer(false);
-        await loginWithStaffPin({ username: cleanUsername, pin: cleanPin });
+        pushToCentralServer(false);
       } catch {
         // ignore network error
       }
 
-      onCompleted(newUserId, createdAdminObj);
+      onCompleted(newUserId);
     } catch (err: any) {
       console.error('Setup error:', err);
       setError('خطا در ثبت اطلاعات مدیر: ' + (err?.message || 'نامشخص'));

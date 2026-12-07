@@ -23,7 +23,6 @@ import {
   getCurrencyLabel,
   optimizeDatabaseStorage,
   normalizePinCode,
-  copyTextSafe,
 } from '../../lib/utils';
 import {
   notifyRawResetToCentralServer,
@@ -225,12 +224,11 @@ export default function SettingsScreen() {
   }, []);
 
   const handleCopyText = (text: string) => {
-    void copyTextSafe(text).then((ok) => {
-      if (ok) {
-        setCopiedUrl(true);
-        setTimeout(() => setCopiedUrl(false), 2500);
-      }
-    });
+    try {
+      navigator.clipboard.writeText(text);
+      setCopiedUrl(true);
+      setTimeout(() => setCopiedUrl(false), 2500);
+    } catch {}
   };
 
   const handleSaveCustomPort = async () => {
@@ -1204,7 +1202,7 @@ pause
         lastAutoBackupAt: '',
         lastAutoBackupStatus: '',
         isRawInitialized: true,
-        requireLoginOnStart: true,
+        requireLoginOnStart: false,
         autoBackupBeforeUpdate: true,
         hideCostPriceFromKitchen: false,
       };
@@ -1456,7 +1454,7 @@ pause
   const currencyLabel = getCurrencyLabel(formData.currencyUnit || 'toman');
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col h-full overflow-hidden bg-slate-50">
+    <div className="flex-1 flex flex-col h-full overflow-hidden bg-slate-50">
       {/* Prominent Header + Full-Width 4-Column Tab Switcher */}
       <div className="bg-white border-b border-slate-200 px-3 sm:px-6 py-3 sm:py-4 shrink-0 shadow-2xs">
         <div className="max-w-5xl mx-auto flex flex-col gap-3">

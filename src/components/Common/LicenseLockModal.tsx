@@ -8,7 +8,6 @@ import {
   LicenseInfo,
 } from '../../lib/licenseManager';
 import { setServerUrl, pullFromCentralServer } from '../../lib/networkSync';
-import { copyTextSafe } from '../../lib/utils';
 
 interface LicenseLockModalProps {
   isOpen: boolean;
@@ -58,13 +57,11 @@ export const LicenseLockModal: React.FC<LicenseLockModalProps> = ({
   if (!isOpen) return null;
 
   const handleCopySystemCode = () => {
-    if (!systemCode) return;
-    void copyTextSafe(systemCode).then((ok) => {
-      if (ok) {
-        setCopiedCode(true);
-        setTimeout(() => setCopiedCode(false), 2500);
-      }
-    });
+    if (navigator.clipboard && systemCode) {
+      navigator.clipboard.writeText(systemCode);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 2500);
+    }
   };
 
   const handleActivate = async (e: React.FormEvent) => {

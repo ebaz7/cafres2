@@ -330,7 +330,7 @@ export default function KitchenProductionScreen({
   };
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col h-full bg-slate-50 overflow-hidden">
+    <div className="flex-1 flex flex-col h-full bg-slate-50 overflow-hidden">
       {/* Compact Header + Mobile Sub-Tab Switcher */}
       <div className="bg-white border-b border-slate-200 px-3 md:px-6 py-2.5 shrink-0">
         <div className="max-w-7xl mx-auto flex flex-col gap-2">
@@ -458,10 +458,10 @@ export default function KitchenProductionScreen({
       )}
 
       {/* Main Content Grid — Zero Page Scroll on Mobile & Desktop */}
-      <div className="flex-1 min-h-0 overflow-hidden p-2.5 md:p-5 max-w-7xl w-full mx-auto grid grid-cols-1 md:grid-cols-12 gap-4">
+      <div className="flex-1 overflow-hidden p-2.5 md:p-5 max-w-7xl w-full mx-auto grid grid-cols-1 md:grid-cols-12 gap-4">
         {/* Panel 1: Menu Items Quantity Input (Left/Right 5 cols on desktop) */}
         <div
-          className={`md:col-span-5 bg-white rounded-2xl border border-slate-200 shadow-xs flex flex-col h-full min-h-0 overflow-hidden ${
+          className={`md:col-span-5 bg-white rounded-2xl border border-slate-200 shadow-xs flex flex-col h-full overflow-hidden ${
             mobileTab === 'input' ? 'flex' : 'hidden md:flex'
           }`}
         >
@@ -641,7 +641,7 @@ export default function KitchenProductionScreen({
 
         {/* Panel 2: Live Raw Material Consumption Breakdown & Submit (Center 4 cols on desktop) */}
         <div
-          className={`md:col-span-4 bg-white rounded-2xl border border-slate-200 shadow-xs flex flex-col h-full min-h-0 overflow-hidden ${
+          className={`md:col-span-4 bg-white rounded-2xl border border-slate-200 shadow-xs flex flex-col h-full overflow-hidden ${
             mobileTab === 'consumption' ? 'flex' : 'hidden md:flex'
           }`}
         >
@@ -839,7 +839,7 @@ export default function KitchenProductionScreen({
 
         {/* Panel 3: Today's Production Per Item & Batch History (3 cols on desktop) */}
         <div
-          className={`md:col-span-3 bg-white rounded-2xl border border-slate-200 shadow-xs flex flex-col h-full min-h-0 overflow-hidden ${
+          className={`md:col-span-3 bg-white rounded-2xl border border-slate-200 shadow-xs flex flex-col h-full overflow-hidden ${
             mobileTab === 'history' ? 'flex' : 'hidden md:flex'
           }`}
         >

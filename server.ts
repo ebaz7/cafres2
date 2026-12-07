@@ -502,23 +502,17 @@ async function startServer() {
 
   app.get('/registerSW.js', (_req, res) => {
     res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0');
-    res.setHeader('CDN-Cache-Control', 'no-store');
-    res.setHeader('Surrogate-Control', 'no-store');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     res.send('// No-op\n');
   });
   app.get('/sw.js', (_req, res) => {
     res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0');
-    res.setHeader('CDN-Cache-Control', 'no-store');
-    res.setHeader('Surrogate-Control', 'no-store');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     res.send('// No-op\n');
   });
   app.get('/dev-sw.js', (_req, res) => {
     res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0');
-    res.setHeader('CDN-Cache-Control', 'no-store');
-    res.setHeader('Surrogate-Control', 'no-store');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     res.send('// No-op\n');
   });
 
@@ -543,7 +537,7 @@ async function startServer() {
       res.json({
         ok: true,
         restaurantName: s?.restaurantName || 'سیستم رستورانی و حسابداری آرکا',
-        requireLoginOnStart: userRows.length > 0 || Boolean(s?.requireLoginOnStart ?? true),
+        requireLoginOnStart: Boolean(s?.requireLoginOnStart),
         users: userRows.map((u) => ({
           id: u.id,
           username: u.username,
@@ -560,14 +554,14 @@ async function startServer() {
 
   app.post('/api/auth/terminal-session', async (_req, res) => {
     try {
-      const userRows = await db
-        .select()
-        .from(appUsers)
-        .where(eq(appUsers.isActive, true))
-        .orderBy(asc(appUsers.id));
-      const requirePin = userRows.length > 0;
+      const [settingsRows, userRows] = await Promise.all([
+        db.select().from(settings).orderBy(asc(settings.id)),
+        db.select().from(appUsers).where(eq(appUsers.isActive, true)).orderBy(asc(appUsers.id)),
+      ]);
+      const s = settingsRows[0];
+      const requirePin = Boolean(s?.requireLoginOnStart) && userRows.length > 0;
       if (requirePin) {
-        res.status(401).json({ ok: false, requirePin: true, error: 'ورود با نام کاربری و رمز عبور الزامی است.' });
+        res.status(401).json({ ok: false, requirePin: true, error: 'احراز هویت با پین پرسنل فعال است.' });
         return;
       }
 
@@ -617,24 +611,16 @@ async function startServer() {
         return;
       }
 
-      const cleanUname =
-        username !== undefined && username !== null ? String(username).trim().toLowerCase() : '';
-      let targetUser = cleanUname
-        ? activeRows.find((u) => (u.username || '').trim().toLowerCase() === cleanUname)
-        : undefined;
-      if (!cleanUname && userId !== undefined && userId !== null) {
-        targetUser = activeRows.find((u) => u.id === Number(userId));
-      } else if (
-        targetUser &&
-        userId !== undefined &&
-        userId !== null &&
-        Number.isFinite(Number(userId)) &&
-        targetUser.id !== Number(userId)
-      ) {
-        // Explicit username wins when user types username directly
+      let targetUser =
+        userId !== undefined && userId !== null
+          ? activeRows.find((u) => u.id === Number(userId))
+          : undefined;
+      if (!targetUser && username) {
+        const cleanUname = String(username).trim().toLowerCase();
+        targetUser = activeRows.find((u) => (u.username || '').trim().toLowerCase() === cleanUname);
       }
       if (!targetUser) {
-        res.status(401).json({ ok: false, error: 'نام کاربری یا کاربر انتخاب شده معتبر نیست.' });
+        res.status(401).json({ ok: false, error: 'کاربر انتخاب شده معتبر نیست.' });
         return;
       }
 
@@ -1244,45 +1230,8 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(
-      express.static(distDir, {
-        setHeaders: (res, filePath) => {
-          const lower = filePath.toLowerCase();
-          if (
-            lower.endsWith('.html') ||
-            lower.endsWith('.webmanifest') ||
-            lower.endsWith('sw.js') ||
-            lower.endsWith('registersw.js')
-          ) {
-            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0');
-            res.setHeader('CDN-Cache-Control', 'no-store');
-            res.setHeader('Cloudflare-CDN-Cache-Control', 'no-store');
-            res.setHeader('Surrogate-Control', 'no-store');
-            res.setHeader('Pragma', 'no-cache');
-            res.setHeader('Expires', '0');
-          } else if (lower.includes(`${path.sep}assets${path.sep}`)) {
-            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-          }
-        },
-      })
-    );
-    app.get('*', (req, res) => {
-      const reqPath = (req.path || '').toLowerCase();
-      const reqExt = path.extname(reqPath);
-      if (reqPath.startsWith('/assets/') || (reqExt && reqExt !== '.html')) {
-        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0');
-        res.setHeader('CDN-Cache-Control', 'no-store');
-        res.setHeader('Cloudflare-CDN-Cache-Control', 'no-store');
-        res.setHeader('Surrogate-Control', 'no-store');
-        res.status(404).type('text/plain').send('Asset Not Found');
-        return;
-      }
-      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0');
-      res.setHeader('CDN-Cache-Control', 'no-store');
-      res.setHeader('Cloudflare-CDN-Cache-Control', 'no-store');
-      res.setHeader('Surrogate-Control', 'no-store');
-      res.setHeader('Pragma', 'no-cache');
-      res.setHeader('Expires', '0');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

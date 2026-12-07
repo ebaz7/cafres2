@@ -56,7 +56,7 @@ export const settings = pgTable('settings', {
   lastAutoBackupAt: text('last_auto_backup_at'),
   lastAutoBackupStatus: text('last_auto_backup_status'),
   isRawInitialized: boolean('is_raw_initialized').notNull().default(false),
-  requireLoginOnStart: boolean('require_login_on_start').notNull().default(true),
+  requireLoginOnStart: boolean('require_login_on_start').notNull().default(false),
   autoBackupBeforeUpdate: boolean('auto_backup_before_update').notNull().default(true),
   hideCostPriceFromKitchen: boolean('hide_cost_price_from_kitchen').notNull().default(false),
   centralLicenseInfo: jsonb('central_license_info').$type<Record<string, any> | null>(),

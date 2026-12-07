@@ -1042,7 +1042,7 @@ export default function POSScreen({
   };
 
   return (
-    <div className="flex-1 min-w-0 min-h-0 max-w-full flex flex-col h-full bg-slate-50 relative overflow-hidden">
+    <div className="flex-1 min-w-0 max-w-full flex flex-col h-full bg-slate-50 relative overflow-hidden">
       {/* Hidden Receipt for Thermal Printer */}
       <div style={{ position: 'absolute', top: '-9999px', left: '-9999px' }} className="print:block">
         {orderToPrint && settings && <Receipt ref={receiptRef} order={orderToPrint} settings={settings} />}

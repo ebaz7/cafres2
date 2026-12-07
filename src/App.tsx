@@ -61,7 +61,6 @@ import {
   initTerminalSession,
   loginWithStaffPin,
   clearSessionToken,
-  getSessionTokenSync,
   setSessionLockedByUser,
   type AuthBootstrapInfo,
 } from './lib/authSession';
@@ -74,7 +73,6 @@ import {
   setServerUrl,
   getNodeRole,
   triggerCloseAutoBackup,
-  flushPendingSyncOnClose,
   runServerAutoBackupCheck,
   SyncState,
 } from './lib/networkSync';
@@ -112,10 +110,15 @@ function AppContent() {
     isViewingClosedYear,
   } = useFiscalYear();
 
-  // Strict in-memory active user (auto-logged out whenever tab/app closes)
-  const [currentUserId, setCurrentUserId] = useState<number | null>(null);
-  const [authenticatedUser, setAuthenticatedUser] = useState<AppUser | null>(null);
-  const [isLocked, setIsLocked] = useState<boolean>(true);
+  const [currentUserId, setCurrentUserId] = useState<number | null>(() => {
+    try {
+      const saved = window.sessionStorage.getItem('arka_active_user_id');
+      return saved ? Number(saved) : null;
+    } catch {
+      return null;
+    }
+  });
+  const [isLocked, setIsLocked] = useState<boolean>(false);
   const [hasCheckedStartLock, setHasCheckedStartLock] = useState<boolean>(false);
 
   // Hardware License Lock State
@@ -145,16 +148,6 @@ function AppContent() {
   const pinRef = useRef<string>('');
   const isSubmittingPinRef = useRef<boolean>(false);
 
-  // Purge any legacy persisted user/session key on startup
-  useEffect(() => {
-    try {
-      window.sessionStorage.removeItem('arka_active_user_id');
-      window.localStorage.removeItem('arka_active_user_id');
-    } catch {
-      // ignore
-    }
-  }, []);
-
   useEffect(() => {
     let cancelled = false;
     async function bootstrapSession() {
@@ -163,7 +156,7 @@ function AppContent() {
         if (cancelled) return;
         if (info) {
           setBootstrapInfo(info);
-          if (info.users.length > 0) {
+          if (info.requireLoginOnStart && info.users.length > 0) {
             setIsLocked(true);
             setHasCheckedStartLock(true);
             setHasApiSession(false);
@@ -185,16 +178,16 @@ function AppContent() {
         }
 
         // Offline / standalone fallback when server is temporarily unreachable at startup
-        const localUsers = await db.appUsers.toArray();
+        const [localSetting, localUsers] = await Promise.all([
+          db.settings.toCollection().first(),
+          db.appUsers.toArray(),
+        ]);
         if (cancelled) return;
         const activeLocal = localUsers.filter((u) => u.isActive !== false);
-        if (activeLocal.length > 0) {
+        const savedSession = window.sessionStorage.getItem('arka_active_user_id');
+        if (localSetting?.requireLoginOnStart && activeLocal.length > 0 && !savedSession) {
           setIsLocked(true);
-          setHasCheckedStartLock(true);
-          setHasApiSession(false);
-          return;
         }
-        setIsLocked(false);
         setHasCheckedStartLock(true);
         setHasApiSession(true);
       } finally {
@@ -268,38 +261,68 @@ function AppContent() {
 
   // Login Modal State
   const [selectedLoginUser, setSelectedLoginUser] = useState<AppUser | null>(null);
-  const [loginUsernameInput, setLoginUsernameInput] = useState<string>('');
   const [pinInput, setPinInput] = useState<string>('');
   const [loginError, setLoginError] = useState<string>('');
   const [showPinText, setShowPinText] = useState<boolean>(false);
 
   const [isInitialSyncPending, setIsInitialSyncPending] = useState<boolean>(true);
 
-  // Update Service Worker cleanly & purge stale legacy caches without fighting registerSW.js
+  // Auto-purge stale Service Worker and webview caches when upgrading versions
   useEffect(() => {
+    let reloading = false;
+    const handleControllerChange = () => {
+      if (reloading) return;
+      reloading = true;
+      window.location.reload();
+    };
     try {
       if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.addEventListener('controllerchange', handleControllerChange);
         navigator.serviceWorker.getRegistrations().then((regs) => {
           regs.forEach((r) => r.update().catch(() => {}));
         }).catch(() => {});
       }
-      const CURRENT_VERSION = '2.3.0-update-recovery';
+      const CURRENT_VERSION = '2.2.0-fast-sync';
       const storedVersion = window.localStorage.getItem('arka_build_version');
       if (storedVersion !== CURRENT_VERSION) {
         window.localStorage.setItem('arka_build_version', CURRENT_VERSION);
+        const purgePromises: Promise<unknown>[] = [];
+        if ('serviceWorker' in navigator) {
+          purgePromises.push(
+            navigator.serviceWorker.getRegistrations().then((regs) =>
+              Promise.all(regs.map((r) => r.unregister()))
+            )
+          );
+        }
         if ('caches' in window) {
-          caches.keys().then((keys) => {
-            keys.forEach((k) => {
-              if (k.includes('html-navigation') || k.includes('precache')) {
-                caches.delete(k).catch(() => {});
+          purgePromises.push(
+            caches.keys().then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+          );
+        }
+        if (storedVersion && purgePromises.length > 0) {
+          const reloadKey = `arka_reloaded_${CURRENT_VERSION}`;
+          const alreadyReloaded = window.sessionStorage.getItem(reloadKey) === '1';
+          if (!alreadyReloaded) {
+            window.sessionStorage.setItem(reloadKey, '1');
+            Promise.allSettled(purgePromises).then(() => {
+              if (!reloading) {
+                reloading = true;
+                window.location.reload();
               }
             });
-          }).catch(() => {});
+          }
         }
       }
     } catch {
       // ignore
     }
+    return () => {
+      try {
+        if ('serviceWorker' in navigator) {
+          navigator.serviceWorker.removeEventListener('controllerchange', handleControllerChange);
+        }
+      } catch {}
+    };
   }, []);
 
   // Initialize central network synchronization and database once session is active
@@ -309,6 +332,7 @@ function AppContent() {
     async function startStartupSync() {
       try {
         await initNetworkSync();
+        await pullFromCentralServer(true);
         await initializeDefaultDatabase();
         const repairRes = await repairExcessZeroInflationInDatabase();
         if (repairRes.modified) {
@@ -325,73 +349,40 @@ function AppContent() {
     startStartupSync();
     const unsubscribe = subscribeSyncState((st) => setSyncState(st));
 
+    const handleWindowClose = () => {
+      triggerCloseAutoBackup();
+    };
+    window.addEventListener('beforeunload', handleWindowClose);
+    window.addEventListener('pagehide', handleWindowClose);
+
     return () => {
       isMounted = false;
       unsubscribe();
+      window.removeEventListener('beforeunload', handleWindowClose);
+      window.removeEventListener('pagehide', handleWindowClose);
     };
   }, [hasApiSession]);
-
-  // Flush pending delta sync, trigger close auto-backup, and automatically log out on app/tab close or bfcache restore
-  useEffect(() => {
-    const handleCloseAndLogout = () => {
-      const token = getSessionTokenSync();
-      if (token) {
-        flushPendingSyncOnClose(token);
-        triggerCloseAutoBackup(token);
-      }
-      clearSessionToken();
-      setSessionLockedByUser(true);
-      try {
-        window.sessionStorage.removeItem('arka_active_user_id');
-        window.localStorage.removeItem('arka_active_user_id');
-      } catch {
-        // ignore
-      }
-      setCurrentUserId(null);
-      setAuthenticatedUser(null);
-      setHasApiSession(false);
-      setIsLocked(true);
-    };
-
-    const handlePageShow = (e: PageTransitionEvent) => {
-      if (e.persisted && !getSessionTokenSync()) {
-        setCurrentUserId(null);
-        setAuthenticatedUser(null);
-        setHasApiSession(false);
-        setIsLocked(true);
-      }
-    };
-
-    window.addEventListener('beforeunload', handleCloseAndLogout);
-    window.addEventListener('pagehide', handleCloseAndLogout);
-    window.addEventListener('pageshow', handlePageShow);
-
-    return () => {
-      window.removeEventListener('beforeunload', handleCloseAndLogout);
-      window.removeEventListener('pagehide', handleCloseAndLogout);
-      window.removeEventListener('pageshow', handlePageShow);
-    };
-  }, []);
 
   // Immediately keep global currency unit synchronized with database settings across all tabs & LAN clients
   if (settings?.currencyUnit && getGlobalCurrencyUnit() !== settings.currencyUnit) {
     setGlobalCurrencyUnit(settings.currencyUnit);
   }
 
+  // Check if requireLoginOnStart is enabled when settings load
+  useEffect(() => {
+    if (settings && !hasCheckedStartLock) {
+      setHasCheckedStartLock(true);
+      const savedSession = window.sessionStorage.getItem('arka_active_user_id');
+      if (settings.requireLoginOnStart && !savedSession) {
+        setIsLocked(true);
+      }
+    }
+  }, [settings, hasCheckedStartLock]);
+
   const activeUsers = useMemo(
     () => appUsers.filter((u) => u.isActive !== false),
     [appUsers]
   );
-
-  // Enforce lock whenever active users exist and no authenticated user session is active
-  useEffect(() => {
-    if (settings && !hasCheckedStartLock) {
-      setHasCheckedStartLock(true);
-      if (activeUsers.length > 0 && !currentUserId && !authenticatedUser) {
-        setIsLocked(true);
-      }
-    }
-  }, [settings, hasCheckedStartLock, activeUsers.length, currentUserId, authenticatedUser]);
 
   const loginUsersList: AppUser[] = useMemo(() => {
     if (activeUsers.length > 0) return activeUsers;
@@ -412,33 +403,23 @@ function AppContent() {
   }, [activeUsers, bootstrapInfo]);
 
   const currentUser: AppUser | undefined = useMemo(() => {
+    if (activeUsers.length === 0) return undefined;
     if (currentUserId !== null) {
       const found = activeUsers.find((u) => u.id === currentUserId);
       if (found) return found;
     }
-    if (authenticatedUser) {
-      const foundByAuth = activeUsers.find(
-        (u) =>
-          (authenticatedUser.id !== undefined && u.id === authenticatedUser.id) ||
-          (authenticatedUser.username &&
-            (u.username || '').trim().toLowerCase() === authenticatedUser.username.trim().toLowerCase())
-      );
-      return foundByAuth || authenticatedUser;
-    }
-    return undefined;
-  }, [activeUsers, currentUserId, authenticatedUser]);
+    return activeUsers.find((u) => u.isAdmin) || activeUsers[0];
+  }, [activeUsers, currentUserId]);
 
   const hasPermission = (perm: PermissionKey): boolean => {
-    if (!currentUser) {
-      return loginUsersList.length === 0;
-    }
+    if (!currentUser) return true;
     if (currentUser.isAdmin) return true;
     return (currentUser.permissions || []).includes(perm);
   };
 
   const allowedTabs = useMemo(() => {
     return ALL_TABS_ORDER.filter((t) => hasPermission(t));
-  }, [currentUser, loginUsersList.length]);
+  }, [currentUser]);
 
   // Redirect activeTab if currentUser does not have permission for it
   useEffect(() => {
@@ -465,15 +446,9 @@ function AppContent() {
     settings?.autoBackupIntervalHours,
   ]);
 
-  // Always resolve the active login target against the live loginUsersList (or explicit username input)
+  // Always resolve the active login target against the live loginUsersList (by ID or username) so background sync never leaves a stale reference
   const activeLoginTarget: AppUser | undefined = useMemo(() => {
     if (loginUsersList.length === 0) return undefined;
-    const typedUsername = loginUsernameInput.trim().toLowerCase();
-    if (typedUsername) {
-      return loginUsersList.find(
-        (u) => (u.username || '').trim().toLowerCase() === typedUsername
-      );
-    }
     if (selectedLoginUser) {
       if (selectedLoginUser.id !== undefined) {
         const byId = loginUsersList.find((u) => u.id === selectedLoginUser.id);
@@ -492,7 +467,7 @@ function AppContent() {
       if (bySavedId) return bySavedId;
     }
     return currentUser || loginUsersList[0];
-  }, [loginUsersList, loginUsernameInput, selectedLoginUser, currentUser, currentUserId]);
+  }, [loginUsersList, selectedLoginUser, currentUser, currentUserId]);
 
   const formatUserDisplayName = (name?: string) => {
     if (!name) return '';
@@ -513,16 +488,10 @@ function AppContent() {
   const handleOpenSwitchUser = () => {
     try {
       window.sessionStorage.removeItem('arka_active_user_id');
-      window.localStorage.removeItem('arka_active_user_id');
     } catch {}
     clearSessionToken();
     setSessionLockedByUser(true);
-    const nextUser = currentUser || loginUsersList[0] || null;
-    setSelectedLoginUser(nextUser);
-    setLoginUsernameInput(nextUser?.username || '');
-    setCurrentUserId(null);
-    setAuthenticatedUser(null);
-    setHasApiSession(false);
+    setSelectedLoginUser(currentUser || loginUsersList[0] || null);
     setPinValueSync('');
     setLoginError('');
     setShowPinText(false);
@@ -532,8 +501,14 @@ function AppContent() {
   };
 
   const completeUserLogin = (targetUser: AppUser) => {
-    setAuthenticatedUser(targetUser);
     setCurrentUserId(targetUser.id || null);
+    try {
+      if (targetUser.id) {
+        window.sessionStorage.setItem('arka_active_user_id', String(targetUser.id));
+      }
+    } catch {
+      // ignore storage error
+    }
     setIsLocked(false);
     setPinValueSync('');
     setLoginError('');
@@ -581,28 +556,10 @@ function AppContent() {
     return false;
   };
 
-  const submitPinLogin = async (
-    targetUser: AppUser | undefined,
-    rawPin: string,
-    isAutoSubmit: boolean = false,
-    explicitUsername?: string
-  ) => {
+  const submitPinLogin = async (targetUser: AppUser, rawPin: string, isAutoSubmit: boolean = false) => {
     if (isSubmittingPinRef.current) return;
     const cleanEntered = normalizePinCode(rawPin);
-    if (!cleanEntered) {
-      if (!isAutoSubmit) {
-        setLoginError('لطفاً رمز عبور یا کد پین را وارد نمایید.');
-      }
-      return;
-    }
-
-    const cleanExplicitUsername = (explicitUsername || '').trim();
-    if (!targetUser && !cleanExplicitUsername) {
-      if (!isAutoSubmit) {
-        setLoginError('لطفاً نام کاربری معتبر وارد کنید یا کاربر را انتخاب نمایید.');
-      }
-      return;
-    }
+    if (!cleanEntered) return;
 
     isSubmittingPinRef.current = true;
     setIsSubmittingPin(true);
@@ -610,47 +567,43 @@ function AppContent() {
 
     try {
       const serverRes = await loginWithStaffPin({
-        userId: cleanExplicitUsername ? undefined : targetUser?.id,
-        username: cleanExplicitUsername || targetUser?.username,
+        userId: targetUser.id,
+        username: targetUser.username,
         pin: cleanEntered,
       });
 
       if (serverRes.ok && serverRes.token) {
         const resolvedUser: AppUser = serverRes.user
           ? {
-              ...(targetUser || {
-                pin: '',
-                isActive: true,
-                createdAt: new Date(),
-              }),
-              id: serverRes.user.id || targetUser?.id,
-              username: serverRes.user.username || cleanExplicitUsername || targetUser?.username || '',
-              fullName: serverRes.user.fullName || targetUser?.fullName || cleanExplicitUsername,
-              roleLabel: serverRes.user.roleLabel || targetUser?.roleLabel || 'کاربر سیستم',
+              ...targetUser,
+              id: serverRes.user.id || targetUser.id,
+              username: serverRes.user.username || targetUser.username,
+              fullName: serverRes.user.fullName || targetUser.fullName,
+              roleLabel: serverRes.user.roleLabel || targetUser.roleLabel,
               isAdmin: serverRes.user.isAdmin,
               permissions: (serverRes.user.permissions || []) as PermissionKey[],
             }
-          : (targetUser as AppUser);
+          : targetUser;
         setHasApiSession(true);
         completeUserLogin(resolvedUser);
         return;
       }
 
       if (serverRes.httpStatus) {
-        if (!isAutoSubmit) {
-          setLoginError(serverRes.error || 'نام کاربری یا رمز عبور / کد پین وارد شده صحیح نیست.');
+        if (!isAutoSubmit || cleanEntered.length >= 4) {
+          setLoginError(serverRes.error || 'رمز عبور / کد پین وارد شده صحیح نیست. لطفاً دوباره وارد کنید.');
           setPinValueSync('');
         }
         return;
       }
 
       // Offline standalone fallback if central server is unreachable
-      if (targetUser && activeUsers.length > 0 && verifyUserPinMatch(targetUser, cleanEntered)) {
+      if (activeUsers.length > 0 && verifyUserPinMatch(targetUser, cleanEntered)) {
         setSessionLockedByUser(false);
         setHasApiSession(true);
         completeUserLogin(targetUser);
-      } else if (!isAutoSubmit) {
-        setLoginError('نام کاربری یا رمز عبور / کد پین وارد شده صحیح نیست.');
+      } else {
+        setLoginError('رمز عبور / کد پین وارد شده صحیح نیست. لطفاً دوباره وارد کنید.');
         setPinValueSync('');
       }
     } finally {
@@ -661,9 +614,9 @@ function AppContent() {
 
   const handleLoginSubmit = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    const typedUsername = loginUsernameInput.trim();
-    const targetUser = activeLoginTarget || (typedUsername ? undefined : loginUsersList[0]);
-    void submitPinLogin(targetUser, pinRef.current, false, typedUsername || undefined);
+    const targetUser = activeLoginTarget || loginUsersList[0];
+    if (!targetUser) return;
+    void submitPinLogin(targetUser, pinRef.current, false);
   };
 
   const handleForceManualSync = async () => {
@@ -710,15 +663,15 @@ function AppContent() {
                   ? 'bg-teal-50 text-teal-700 font-extrabold shadow-2xs border border-teal-200'
                   : 'text-slate-600 hover:bg-slate-50'
               }`
-            : `p-1.5 rounded-xl w-[92px] min-h-[46px] shrink-0 ${
+            : `p-2 rounded-xl w-22 h-15 ${
                 isActive
                   ? 'bg-teal-600 text-white shadow-xs'
                   : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
               }`
         }`}
       >
-        <Icon size={mobile ? 19 : 18} className="mb-0.5" />
-        <span className={`${mobile ? 'text-[10.5px] leading-tight' : 'text-[10.5px] leading-tight font-bold'} whitespace-nowrap`}>
+        <Icon size={mobile ? 19 : 20} className={mobile ? 'mb-0.5' : 'mb-1'} />
+        <span className={`${mobile ? 'text-[10.5px] leading-tight' : 'text-[11px] font-bold'} whitespace-nowrap`}>
           {label}
         </span>
         {badge && !mobile && (
@@ -747,22 +700,21 @@ function AppContent() {
     );
   }
 
-  // 1. Mandatory Staff Username + Password/PIN Login / User Switcher Overlay
-  if (loginUsersList.length > 0 && (isLocked || !hasApiSession || !currentUser)) {
-    const typedUsername = loginUsernameInput.trim();
-    const activeTarget = activeLoginTarget;
+  // 1. Classic Staff & PIN Login / User Switcher Overlay
+  if (isLocked && loginUsersList.length > 0) {
+    const activeTarget = activeLoginTarget || loginUsersList[0];
     const isDesktopFinePointer =
       typeof window !== 'undefined' &&
       typeof window.matchMedia === 'function' &&
       window.matchMedia('(pointer: fine)').matches;
-    const knownPinLen = normalizePinCode(activeTarget?.pin).length;
+    const expectedPinLen = Math.max(4, normalizePinCode(activeTarget?.pin).length || 4);
 
     const handleKeypadDigitPress = (digit: string) => {
       if (isSubmittingPinRef.current) return;
       setLoginError('');
       const nextPin = setPinValueSync(pinRef.current + digit);
-      if (activeTarget && knownPinLen >= 4 && nextPin.length === knownPinLen) {
-        void submitPinLogin(activeTarget, nextPin, true, typedUsername || undefined);
+      if (activeTarget && nextPin.length >= expectedPinLen) {
+        void submitPinLogin(activeTarget, nextPin, true);
       }
     };
 
@@ -780,29 +732,27 @@ function AppContent() {
               {settings?.restaurantName || bootstrapInfo?.restaurantName || 'سیستم رستورانی و حسابداری آرکا'}
             </h1>
             <p className="text-xs text-slate-500">
-              نام کاربری و رمز عبور (کد پین) خود را برای ورود به سیستم وارد نمایید
+              حساب کاربری خود را انتخاب کرده و رمز عبور (پین) را وارد نمایید
             </p>
           </div>
 
-          {/* Quick User Selection List */}
+          {/* User Selection List */}
           <div className="space-y-1.5">
             <label className="block text-xs font-extrabold text-slate-700">
-              ۱. انتخاب سریع کاربر (یا درج نام کاربری زیر):
+              ۱. انتخاب کاربر سیستم:
             </label>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-44 overflow-y-auto p-1 rounded-2xl bg-slate-50/60 border border-slate-100">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-52 overflow-y-auto p-1 rounded-2xl bg-slate-50/60 border border-slate-100">
               {loginUsersList.map((u) => {
                 const isSelected =
-                  Boolean(activeTarget) &&
-                  ((activeTarget?.id !== undefined && activeTarget.id === u.id) ||
-                    (Boolean(activeTarget?.username) &&
-                      (activeTarget?.username || '').toLowerCase() === (u.username || '').toLowerCase()));
+                  (activeTarget?.id !== undefined && activeTarget.id === u.id) ||
+                  (Boolean(activeTarget?.username) &&
+                    (activeTarget?.username || '').toLowerCase() === (u.username || '').toLowerCase());
                 return (
                   <button
                     key={u.id || u.username}
                     type="button"
                     onClick={() => {
                       setSelectedLoginUser(u);
-                      setLoginUsernameInput(u.username || '');
                       setPinValueSync('');
                       setLoginError('');
                     }}
@@ -834,51 +784,24 @@ function AppContent() {
             </div>
           </div>
 
-          {/* Username + PIN / Password Form + Touch Keypad */}
+          {/* PIN / Password Form + Touch Keypad */}
           <form onSubmit={handleLoginSubmit} className="space-y-3">
-            <div>
-              <label className="block text-xs font-extrabold text-slate-700 mb-1">
-                نام کاربری (Username):
-              </label>
-              <input
-                type="text"
-                autoComplete="username"
-                autoCorrect="off"
-                autoCapitalize="off"
-                spellCheck={false}
-                value={loginUsernameInput}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setLoginUsernameInput(val);
-                  setLoginError('');
-                  const matched = loginUsersList.find(
-                    (u) => (u.username || '').trim().toLowerCase() === val.trim().toLowerCase()
-                  );
-                  setSelectedLoginUser(matched || null);
-                }}
-                placeholder={activeTarget?.username || 'مثلاً admin'}
-                className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-300 focus:border-teal-600 focus:outline-none text-left font-mono text-sm font-bold text-slate-900"
-                dir="ltr"
-              />
-            </div>
-
             <div>
               <div className="flex items-center justify-between mb-1">
                 <label className="block text-xs font-extrabold text-slate-700">
-                  ۲. رمز عبور / کد پین{' '}
-                  {activeTarget ? `«${formatUserDisplayName(activeTarget.fullName)}»` : ''}:
+                  ۲. رمز عبور / کد پین «{formatUserDisplayName(activeTarget?.fullName)}»:
                 </label>
                 {pinInput.length > 0 && (
                   <span className="text-[11px] font-bold text-teal-700 bg-teal-50 px-2 py-0.5 rounded-md">
-                    {pinInput.length} کاراکتر وارد شده
+                    {pinInput.length} رقم وارد شده
                   </span>
                 )}
               </div>
               <div className="relative">
                 <input
                   type={showPinText ? 'text' : 'password'}
-                  inputMode="text"
-                  autoComplete="current-password"
+                  inputMode="numeric"
+                  autoComplete="off"
                   autoCorrect="off"
                   autoCapitalize="off"
                   spellCheck={false}
@@ -886,18 +809,8 @@ function AppContent() {
                   onChange={(e) => {
                     const cleanVal = setPinValueSync(e.target.value);
                     setLoginError('');
-                    if (
-                      activeTarget &&
-                      knownPinLen >= 4 &&
-                      cleanVal.length === knownPinLen &&
-                      !isSubmittingPinRef.current
-                    ) {
-                      void submitPinLogin(
-                        activeTarget,
-                        cleanVal,
-                        true,
-                        loginUsernameInput.trim() || undefined
-                      );
+                    if (activeTarget && cleanVal.length >= expectedPinLen && !isSubmittingPinRef.current) {
+                      void submitPinLogin(activeTarget, cleanVal, true);
                     }
                   }}
                   placeholder="••••"
@@ -986,8 +899,8 @@ function AppContent() {
     );
   }
 
-  // 2. Initial network sync loading screen ONLY when no authenticated user & no local users exist yet
-  if (isInitialSyncPending && appUsers.length === 0 && !authenticatedUser) {
+  // 2. Initial network sync loading screen when local DB is empty
+  if (isInitialSyncPending && appUsers.length === 0) {
     return (
       <div className="fixed inset-0 z-50 bg-slate-900 flex flex-col items-center justify-center p-6 text-white text-center" dir="rtl">
         <div className="w-16 h-16 rounded-2xl bg-teal-500/20 border border-teal-500/40 flex items-center justify-center text-teal-400 mb-4 animate-bounce">
@@ -1002,14 +915,12 @@ function AppContent() {
   }
 
   // 3. 100% Raw Factory State Setup: ONLY show FirstTimeAdminSetup if sync completed AND DB is still 100% empty!
-  if (!isInitialSyncPending && appUsers.length === 0 && !(bootstrapInfo?.users?.length)) {
+  if (!isInitialSyncPending && appUsers.length === 0) {
     return (
       <FirstTimeAdminSetup
         settings={settings}
-        onCompleted={(newAdminId, adminUserObj) => {
+        onCompleted={(newAdminId) => {
           setCurrentUserId(newAdminId);
-          if (adminUserObj) setAuthenticatedUser(adminUserObj);
-          setHasApiSession(true);
           setIsLocked(false);
           setActiveTab('pos');
         }}
@@ -1019,7 +930,7 @@ function AppContent() {
 
   return (
     <div
-      className="arka-app-shell flex flex-col md:flex-row w-screen max-w-full bg-slate-100 overflow-hidden"
+      className="flex flex-col md:flex-row h-[100dvh] w-screen max-w-full bg-slate-100 overflow-hidden"
       dir="rtl"
     >
       {/* Mobile Compact Top Header Bar */}
@@ -1112,8 +1023,8 @@ function AppContent() {
         </div>
       </header>
 
-      {/* Sidebar Navigation (Desktop - scrollable on 1024x768 / Windows 7 screens so all tabs remain accessible) */}
-      <aside className="hidden md:flex w-28 h-full min-h-0 overflow-y-auto overflow-x-hidden bg-white border-l border-slate-200 flex-col items-center py-2 justify-between z-10 shrink-0">
+      {/* Sidebar Navigation (Desktop) */}
+      <aside className="hidden md:flex w-28 bg-white border-l border-slate-200 flex-col items-center py-2 justify-between z-10 shrink-0">
         <div className="flex flex-col items-center gap-1 w-full">
           <div className="mb-0.5 flex flex-col items-center gap-0.5 shrink-0">
             <div className="w-9 h-9 rounded-2xl overflow-hidden border border-slate-100 bg-white flex items-center justify-center p-0.5">
@@ -1253,7 +1164,7 @@ function AppContent() {
       </aside>
 
       {/* Main Content Area */}
-      <main className="flex-1 min-w-0 min-h-0 max-w-full flex flex-col overflow-hidden">
+      <main className="flex-1 min-w-0 max-w-full flex flex-col overflow-hidden">
         {isViewingClosedYear && selectedFiscalYear && (
           <div className="bg-amber-50 border-b border-amber-300 px-3 sm:px-5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0 z-20">
             <div className="flex items-center gap-2 text-amber-950 font-extrabold">
@@ -1294,7 +1205,7 @@ function AppContent() {
           <MenuManagerScreen key={`menu-${settings?.currencyUnit || 'toman'}`} />
         )}
         {activeTab === 'reports' && hasPermission('reports') && (
-          <ReportsScreen key={`rep-${settings?.currencyUnit || 'toman'}`} currentUser={currentUser} />
+          <ReportsScreen key={`rep-${settings?.currencyUnit || 'toman'}`} />
         )}
         {activeTab === 'customers' && hasPermission('customers') && (
           <CustomersScreen key={`cust-${settings?.currencyUnit || 'toman'}`} />

@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS "settings" (
   "last_auto_backup_at" text,
   "last_auto_backup_status" text,
   "is_raw_initialized" boolean NOT NULL DEFAULT false,
-  "require_login_on_start" boolean NOT NULL DEFAULT true,
+  "require_login_on_start" boolean NOT NULL DEFAULT false,
   "auto_backup_before_update" boolean NOT NULL DEFAULT true,
   "hide_cost_price_from_kitchen" boolean NOT NULL DEFAULT false,
   "central_license_info" jsonb,
@@ -338,26 +338,10 @@ CREATE TABLE IF NOT EXISTS "fiscal_years" (
   "updated_at_ms" bigint NOT NULL DEFAULT 1
 );
 
-ALTER TABLE "orders" ADD COLUMN IF NOT EXISTS "self_service_half_price_guests" integer;
-ALTER TABLE "orders" ADD COLUMN IF NOT EXISTS "self_service_half_price_unit_price" bigint;
-ALTER TABLE "orders" ADD COLUMN IF NOT EXISTS "cogs_amount" bigint;
 ALTER TABLE "orders" ADD COLUMN IF NOT EXISTS "fiscal_year_id" integer;
-ALTER TABLE "journal_vouchers" ADD COLUMN IF NOT EXISTS "salary_period_key" text;
 ALTER TABLE "journal_vouchers" ADD COLUMN IF NOT EXISTS "fiscal_year_id" integer;
 ALTER TABLE "cheques" ADD COLUMN IF NOT EXISTS "fiscal_year_id" integer;
 ALTER TABLE "inventory_transactions" ADD COLUMN IF NOT EXISTS "fiscal_year_id" integer;
 ALTER TABLE "kitchen_productions" ADD COLUMN IF NOT EXISTS "fiscal_year_id" integer;
 ALTER TABLE "cash_closures" ADD COLUMN IF NOT EXISTS "fiscal_year_id" integer;
-ALTER TABLE "settings" ADD COLUMN IF NOT EXISTS "require_login_on_start" boolean NOT NULL DEFAULT true;
-ALTER TABLE "settings" ADD COLUMN IF NOT EXISTS "auto_backup_before_update" boolean NOT NULL DEFAULT true;
-ALTER TABLE "settings" ADD COLUMN IF NOT EXISTS "hide_cost_price_from_kitchen" boolean NOT NULL DEFAULT false;
-ALTER TABLE "settings" ADD COLUMN IF NOT EXISTS "central_license_info" jsonb;
-ALTER TABLE "settings" ADD COLUMN IF NOT EXISTS "quick_beverages_currency_synced" boolean DEFAULT true;
-ALTER TABLE "settings" ADD COLUMN IF NOT EXISTS "is_default_seed" boolean DEFAULT false;
-ALTER TABLE "persons" ADD COLUMN IF NOT EXISTS "monthly_salary" bigint DEFAULT 0;
-ALTER TABLE "persons" ADD COLUMN IF NOT EXISTS "employment_start_date" timestamp;
-ALTER TABLE "persons" ADD COLUMN IF NOT EXISTS "accrue_current_month_immediately" boolean DEFAULT true;
-ALTER TABLE "bank_accounts" ADD COLUMN IF NOT EXISTS "has_cheque_book" boolean DEFAULT false;
-ALTER TABLE "bank_accounts" ADD COLUMN IF NOT EXISTS "cheque_book_series" text;
-ALTER TABLE "bank_accounts" ADD COLUMN IF NOT EXISTS "cheque_book_pages" integer DEFAULT 50;
 

@@ -34,10 +34,6 @@ export async function getAuthToken(): Promise<string | null> {
   return inMemorySessionToken;
 }
 
-export function getSessionTokenSync(): string | null {
-  return inMemorySessionToken;
-}
-
 export function clearSessionToken(): void {
   inMemorySessionToken = null;
 }
@@ -82,7 +78,7 @@ export async function fetchAuthBootstrap(customBaseUrl?: string): Promise<AuthBo
   try {
     const baseUrl = resolveAuthBaseUrl(customBaseUrl);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 2500);
+    const timer = setTimeout(() => controller.abort(), 5000);
     const res = await fetch(`${baseUrl}/api/auth/bootstrap`, {
       method: 'GET',
       headers: { Accept: 'application/json' },

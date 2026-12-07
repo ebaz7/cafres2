@@ -113,7 +113,7 @@ export default function AccountingScreen() {
   ];
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col h-full bg-slate-50 overflow-hidden">
+    <div className="flex-1 flex flex-col h-full bg-slate-50 overflow-hidden">
       {/* Top Accounting Hood Navigation Bar */}
       <div className="bg-white border-b border-slate-200 px-3 py-2 sm:px-6 sm:py-3.5 shrink-0">
         <div className="max-w-7xl mx-auto flex flex-col gap-1.5 sm:gap-3">
@@ -192,7 +192,7 @@ export default function AccountingScreen() {
       </div>
 
       {/* Main Content Area */}
-      <div className="flex-1 min-h-0 overflow-y-auto p-2.5 sm:p-6">
+      <div className="flex-1 overflow-y-auto p-2.5 sm:p-6">
         <div className="max-w-7xl mx-auto">
           {activeSubTab === 'overview_pnl' && (
             <PnLAndOverviewTab

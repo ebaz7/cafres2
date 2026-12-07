@@ -66,10 +66,8 @@ const knownSyncedKeys: Record<string, Set<string>> = {};
 
 // Set of keys locally created/updated on this terminal that have NOT yet been confirmed pushed to server
 const dirtyRecordKeys: Record<string, Set<string>> = {};
-const dirtyRecordsCache: Record<string, Map<string, any>> = {};
 const dirtyTables = new Set<string>();
 let hasPendingPush = false;
-let localMutationEpoch = 0;
 let lastSuccessfulPushMs = 0;
 
 // Offset between central server clock and local device clock (serverTimeMs - Date.now())
@@ -171,7 +169,6 @@ function savePersistedDirtyState() {
 
 function markRecordDirty(tableName: string, item?: any, primKey?: any) {
   if (!tableName) return;
-  localMutationEpoch += 1;
   hasPendingPush = true;
   dirtyTables.add(tableName);
   if (!dirtyRecordKeys[tableName]) {
@@ -184,27 +181,12 @@ function markRecordDirty(tableName: string, item?: any, primKey?: any) {
   if (primKey !== undefined && primKey !== null) {
     dirtyRecordKeys[tableName].add(String(primKey));
   }
-  if (item && typeof item === 'object') {
-    if (!dirtyRecordsCache[tableName]) {
-      dirtyRecordsCache[tableName] = new Map<string, any>();
-    }
-    const cacheKey = k || (primKey !== undefined && primKey !== null ? String(primKey) : '');
-    if (cacheKey) {
-      dirtyRecordsCache[tableName].set(cacheKey, {
-        ...item,
-        id: item.id ?? primKey,
-      });
-    }
-  }
   savePersistedDirtyState();
 }
 
 function clearDirtyStateAfterSuccessfulPush() {
   for (const k of Object.keys(dirtyRecordKeys)) {
     delete dirtyRecordKeys[k];
-  }
-  for (const k of Object.keys(dirtyRecordsCache)) {
-    delete dirtyRecordsCache[k];
   }
   dirtyTables.clear();
   hasPendingPush = false;
@@ -361,9 +343,6 @@ export function recordRecordDeletion(tableName: string, objOrKey: any, primKey?:
     if (dirtyRecordKeys[tableName]) {
       dirtyRecordKeys[tableName].delete(key);
     }
-    if (dirtyRecordsCache[tableName]) {
-      dirtyRecordsCache[tableName].delete(key);
-    }
   };
 
   if (obj) {
@@ -402,7 +381,6 @@ export function recordRecordDeletion(tableName: string, objOrKey: any, primKey?:
     }
   }
 
-  localMutationEpoch += 1;
   hasPendingPush = true;
   savePersistedDeletedRecords();
   savePersistedDirtyState();
@@ -999,110 +977,12 @@ export async function mergeServerDataIntoDexie(
   };
 
   /**
-   * Fast single-transaction O(1)-indexed chronological table synchronizer across all tables.
-   * Avoids per-row Dexie transaction overhead so 10k+ records sync in milliseconds instead of minutes.
+   * Generic chronological table synchronizer across all 16 tables
    */
-  const buildLocalIndex = (tableName: string, items: any[]) => {
-    const byId = new Map<any, any>();
-    const byCanonical = new Map<string, any>();
-    const byAltKey = new Map<string, any>();
-
-    for (const item of items) {
-      if (!item) continue;
-      if (item.id !== undefined && item.id !== null) byId.set(item.id, item);
-      const ck = getRecordCanonicalKey(tableName, item);
-      if (ck && !byCanonical.has(ck)) byCanonical.set(ck, item);
-
-      if (tableName === 'orders' && item.invoiceNumber !== undefined) {
-        byAltKey.set(`inv:${item.invoiceNumber}`, item);
-      } else if (tableName === 'journalVouchers' && item.voucherNumber !== undefined) {
-        byAltKey.set(`voc:${item.voucherNumber}`, item);
-      } else if (tableName === 'customers' && item.phone) {
-        byAltKey.set(`ph:${item.phone}`, item);
-      } else if ((tableName === 'categories' || tableName === 'menuItems' || tableName === 'rawMaterials' || tableName === 'persons') && item.name) {
-        byAltKey.set(`nm:${item.name}`, item);
-      } else if (tableName === 'cashClosures' && item.dateLabel) {
-        byAltKey.set(`dl:${item.dateLabel}`, item);
-      } else if (tableName === 'kitchenProductions' && item.batchNumber) {
-        byAltKey.set(`bn:${item.batchNumber}`, item);
-      } else if (tableName === 'productionRecipes') {
-        if (item.menuItemId !== undefined) byAltKey.set(`mid:${item.menuItemId}`, item);
-        if (item.menuItemName) byAltKey.set(`mnm:${item.menuItemName}`, item);
-      } else if (tableName === 'bankAccounts' && item.bankName) {
-        byAltKey.set(`bk:${item.bankName}|${item.cardNumber || ''}`, item);
-        if (!byAltKey.has(`bkn:${item.bankName}`)) byAltKey.set(`bkn:${item.bankName}`, item);
-      } else if (tableName === 'cheques' && item.chequeNumber) {
-        byAltKey.set(`ch:${item.chequeNumber}`, item);
-      } else if (tableName === 'accounts' && item.code) {
-        byAltKey.set(`cd:${String(item.code)}`, item);
-      } else if (tableName === 'fiscalYears' && item.code) {
-        byAltKey.set(`cd:${String(item.code)}`, item);
-      } else if (tableName === 'appUsers' && item.username) {
-        byAltKey.set(`un:${String(item.username).trim().toLowerCase()}`, item);
-      }
-    }
-
-    const findMatch = (sItem: any): any | undefined => {
-      if (!sItem) return undefined;
-      switch (tableName) {
-        case 'orders':
-          return sItem.invoiceNumber !== undefined
-            ? byAltKey.get(`inv:${sItem.invoiceNumber}`)
-            : byId.get(sItem.id);
-        case 'journalVouchers':
-          return sItem.voucherNumber !== undefined
-            ? byAltKey.get(`voc:${sItem.voucherNumber}`)
-            : byId.get(sItem.id);
-        case 'customers':
-          return (sItem.phone && byAltKey.get(`ph:${sItem.phone}`)) || (sItem.id && byId.get(sItem.id));
-        case 'categories':
-        case 'menuItems':
-        case 'rawMaterials':
-        case 'persons':
-          return (sItem.name && byAltKey.get(`nm:${sItem.name}`)) || (sItem.id && byId.get(sItem.id));
-        case 'cashClosures':
-          return (sItem.dateLabel && byAltKey.get(`dl:${sItem.dateLabel}`)) || (sItem.id && byId.get(sItem.id));
-        case 'kitchenProductions':
-          return (sItem.batchNumber && byAltKey.get(`bn:${sItem.batchNumber}`)) || (sItem.id && byId.get(sItem.id));
-        case 'inventoryTransactions':
-          return sItem.id ? byId.get(sItem.id) : undefined;
-        case 'productionRecipes':
-          return (
-            (sItem.menuItemId !== undefined && byAltKey.get(`mid:${sItem.menuItemId}`)) ||
-            (sItem.menuItemName && byAltKey.get(`mnm:${sItem.menuItemName}`)) ||
-            (sItem.id && byId.get(sItem.id))
-          );
-        case 'bankAccounts':
-          return (
-            (sItem.bankName &&
-              ((!sItem.cardNumber && byAltKey.get(`bkn:${sItem.bankName}`)) ||
-                byAltKey.get(`bk:${sItem.bankName}|${sItem.cardNumber || ''}`))) ||
-            (sItem.id && byId.get(sItem.id))
-          );
-        case 'cheques':
-          return (sItem.chequeNumber && byAltKey.get(`ch:${sItem.chequeNumber}`)) || (sItem.id && byId.get(sItem.id));
-        case 'accounts':
-          return (sItem.code && byAltKey.get(`cd:${String(sItem.code)}`)) || (!sItem.code && sItem.id && byId.get(sItem.id));
-        case 'fiscalYears':
-          return (sItem.code && byAltKey.get(`cd:${String(sItem.code)}`)) || (sItem.id && byId.get(sItem.id));
-        case 'appUsers':
-          return (
-            (sItem.username && byAltKey.get(`un:${String(sItem.username).trim().toLowerCase()}`)) ||
-            (!sItem.username && sItem.id && byId.get(sItem.id))
-          );
-        default: {
-          const ck = getRecordCanonicalKey(tableName, sItem);
-          return (ck && byCanonical.get(ck)) || (sItem.id !== undefined ? byId.get(sItem.id) : undefined);
-        }
-      }
-    };
-
-    return { byId, findMatch };
-  };
-
   const syncTableChronologically = async (
     tableName: string,
-    serverArrayRaw: any[] | undefined
+    serverArrayRaw: any[] | undefined,
+    findExistingLocal: (sItem: any, localAll: any[]) => any | undefined
   ) => {
     if (!Array.isArray(serverArrayRaw)) return;
     const table = (db as any)[tableName];
@@ -1118,82 +998,62 @@ export async function mergeServerDataIntoDexie(
       if (k) serverKeyMap.set(k, sItem);
     }
 
-    const serverIndex = buildLocalIndex(tableName, serverItems);
     const previouslySyncedSet = knownSyncedKeys[tableName] || new Set<string>();
     const dirtySet = dirtyRecordKeys[tableName] || new Set<string>();
+    const localItems = await table.toArray();
 
-    await db.transaction('rw', table, async () => {
-      const localItems = await table.toArray();
-      const deleteIds: any[] = [];
-      const deletedIdSet = new Set<any>();
-      const remainingLocalItems: any[] = [];
+    // 1. Check local items: ONLY delete if explicitly tombstoned in deletedRecordsV3 or previously synced & removed on a non-empty server table
+    for (const lItem of localItems) {
+      if (!lItem) continue;
+      const k = getRecordCanonicalKey(tableName, lItem);
+      if (!k) continue;
 
-      for (const lItem of localItems) {
-        if (!lItem) continue;
-        const k = getRecordCanonicalKey(tableName, lItem);
-        if (!k) {
-          remainingLocalItems.push(lItem);
+      const deletedByTombstone = isRecordDeletedInMap(tableName, lItem, k, localDeletedRecords);
+      if (deletedByTombstone) {
+        if (lItem.id !== undefined) {
+          try {
+            await table.delete(lItem.id);
+          } catch {}
+        }
+        continue;
+      }
+
+      if (!serverKeyMap.has(k)) {
+        // Also check if server has the same record under a business match (e.g. same bankName or menu name)
+        const matchingServerItem = findExistingLocal(lItem, serverItems);
+        if (matchingServerItem) {
           continue;
         }
 
-        const deletedByTombstone = isRecordDeletedInMap(tableName, lItem, k, localDeletedRecords);
-        if (deletedByTombstone) {
-          if (lItem.id !== undefined) {
-            deleteIds.push(lItem.id);
-            deletedIdSet.add(lItem.id);
-          }
-          continue;
-        }
+        const isLocallyDirty =
+          dirtySet.has(k) ||
+          (lItem.id !== undefined && dirtySet.has(String(lItem.id))) ||
+          (hasPendingPush && dirtyTables.has(tableName));
 
-        if (!serverKeyMap.has(k)) {
-          const matchingServerItem = serverIndex.findMatch(lItem);
-          if (matchingServerItem) {
-            remainingLocalItems.push(lItem);
-            continue;
+        if (!isLocallyDirty && (previouslySyncedSet.has(k) || !isStartup)) {
+          // Record was previously synced with the server (or removed on another client) -> delete locally (except system accounts and fiscalYears)
+          if (tableName !== 'accounts' && tableName !== 'fiscalYears' && lItem.id !== undefined) {
+            try {
+              await table.delete(lItem.id);
+            } catch {}
           }
-
-          const isLocallyDirty =
-            dirtySet.has(k) ||
-            (lItem.id !== undefined && dirtySet.has(String(lItem.id))) ||
-            (hasPendingPush && dirtyTables.has(tableName));
-
-          if (!isLocallyDirty && (previouslySyncedSet.has(k) || !isStartup)) {
-            if (tableName !== 'accounts' && tableName !== 'fiscalYears' && lItem.id !== undefined) {
-              deleteIds.push(lItem.id);
-              deletedIdSet.add(lItem.id);
-              continue;
-            }
-          } else if (isLocallyDirty) {
-            hasUnsyncedLocalRecords = true;
-          }
-        }
-        remainingLocalItems.push(lItem);
-      }
-
-      if (deleteIds.length > 0) {
-        try {
-          await table.bulkDelete(deleteIds);
-        } catch {
-          for (const did of deleteIds) {
-            try { await table.delete(did); } catch {}
-          }
+        } else if (isLocallyDirty) {
+          // Local record was explicitly created/edited on this terminal and not yet on the server -> push to server
+          hasUnsyncedLocalRecords = true;
         }
       }
+    }
 
-      const localIndex = buildLocalIndex(tableName, remainingLocalItems);
-      const toPut: any[] = [];
-      const toAdd: any[] = [];
-      const trackedKeys = new Set<string>(serverKeyMap.keys());
-      for (const lItem of remainingLocalItems) {
-        const lk = getRecordCanonicalKey(tableName, lItem);
-        if (lk) trackedKeys.add(lk);
-      }
+    // Re-fetch remaining local items after deletions
+    const remainingLocalItems = await table.toArray();
 
-      for (const sItem of serverItems) {
-        const k = getRecordCanonicalKey(tableName, sItem);
-        if (!k) continue;
+    // 2. Upsert server items into local Dexie respecting chronological order (_updatedAtMs)
+    for (const sItem of serverItems) {
+      const k = getRecordCanonicalKey(tableName, sItem);
+      if (!k) continue;
 
-        const existingLocal = localIndex.findMatch(sItem);
+      try {
+        const existingLocal = findExistingLocal(sItem, remainingLocalItems);
         if (existingLocal) {
           const sTime = getRecordTimestampMs(sItem);
           const lTime = getRecordTimestampMs(existingLocal);
@@ -1210,69 +1070,125 @@ export async function mergeServerDataIntoDexie(
           } else {
             const candidate = { ...sItem, id: existingLocal.id, _isDefaultSeed: false };
             if (JSON.stringify(existingLocal) !== JSON.stringify(candidate)) {
-              toPut.push(candidate);
+              await table.put(candidate);
             }
           }
         } else {
-          const conflict = sItem.id !== undefined && !deletedIdSet.has(sItem.id) ? localIndex.byId.get(sItem.id) : null;
+          // New item from server
+          const conflict = sItem.id !== undefined ? await table.get(sItem.id) : null;
           if (conflict && getRecordCanonicalKey(tableName, conflict) !== k) {
             const { id: _, ...withoutId } = sItem;
-            toAdd.push({ ...withoutId, _isDefaultSeed: false });
+            await table.add({ ...withoutId, _isDefaultSeed: false });
           } else {
-            toPut.push({ ...sItem, _isDefaultSeed: false });
+            await table.put({ ...sItem, _isDefaultSeed: false });
           }
         }
-      }
-
-      if (toPut.length > 0) {
+      } catch (e) {
+        // Fallback if unique index constraint occurred on username/code/menuItemId
         try {
-          await table.bulkPut(toPut);
-        } catch {
-          for (const rec of toPut) {
-            try {
-              await table.put(rec);
-            } catch {
-              try {
-                const { id: _, ...withoutId } = rec;
-                await table.add(withoutId);
-              } catch {}
-            }
-          }
+          const { id: _, ...withoutId } = sItem;
+          await table.add({ ...withoutId, _isDefaultSeed: false });
+        } catch (innerErr) {
+          console.warn(`Error syncing table ${tableName} record ${k}:`, innerErr || e);
         }
       }
+    }
 
-      if (toAdd.length > 0) {
-        try {
-          await table.bulkAdd(toAdd);
-        } catch {
-          for (const rec of toAdd) {
-            try {
-              await table.add(rec);
-            } catch {}
-          }
-        }
-      }
-
-      knownSyncedKeys[tableName] = trackedKeys;
-    });
+    // 3. Record current keys as known synced keys
+    const finalLocalItems = await table.toArray();
+    knownSyncedKeys[tableName] = new Set([
+      ...Array.from(serverKeyMap.keys()),
+      ...finalLocalItems.map((it: any) => getRecordCanonicalKey(tableName, it)).filter(Boolean),
+    ]);
   };
 
-  await syncTableChronologically('orders', serverData.orders);
-  await syncTableChronologically('journalVouchers', serverData.journalVouchers);
-  await syncTableChronologically('customers', serverData.customers);
-  await syncTableChronologically('categories', serverData.categories);
-  await syncTableChronologically('menuItems', serverData.menuItems);
-  await syncTableChronologically('cashClosures', serverData.cashClosures);
-  await syncTableChronologically('kitchenProductions', serverData.kitchenProductions);
-  await syncTableChronologically('inventoryTransactions', serverData.inventoryTransactions);
-  await syncTableChronologically('rawMaterials', serverData.rawMaterials);
-  await syncTableChronologically('productionRecipes', serverData.productionRecipes);
-  await syncTableChronologically('bankAccounts', serverData.bankAccounts);
-  await syncTableChronologically('persons', serverData.persons);
-  await syncTableChronologically('cheques', serverData.cheques);
-  await syncTableChronologically('accounts', serverData.accounts);
-  await syncTableChronologically('fiscalYears', serverData.fiscalYears);
-  await syncTableChronologically('appUsers', serverData.appUsers);
+  // 1. Orders
+  await syncTableChronologically('orders', serverData.orders, (sOrder, localAll) =>
+    localAll.find((lo) => sOrder.invoiceNumber !== undefined && lo.invoiceNumber === sOrder.invoiceNumber) ||
+    localAll.find((lo) => sOrder.invoiceNumber === undefined && lo.id === sOrder.id)
+  );
+
+  // 2. Journal Vouchers
+  await syncTableChronologically('journalVouchers', serverData.journalVouchers, (sVoucher, localAll) =>
+    localAll.find((lv) => sVoucher.voucherNumber !== undefined && lv.voucherNumber === sVoucher.voucherNumber) ||
+    localAll.find((lv) => sVoucher.voucherNumber === undefined && lv.id === sVoucher.id)
+  );
+
+  // 3. Customers
+  await syncTableChronologically('customers', serverData.customers, (sCust, localAll) =>
+    localAll.find((lc) => sCust.phone && lc.phone === sCust.phone) ||
+    localAll.find((lc) => lc.id && lc.id === sCust.id)
+  );
+
+  // 4. Categories
+  await syncTableChronologically('categories', serverData.categories, (sCat, localAll) =>
+    localAll.find((lc) => sCat.name && lc.name === sCat.name) ||
+    localAll.find((lc) => sCat.id && lc.id === sCat.id)
+  );
+
+  // 5. Menu Items
+  await syncTableChronologically('menuItems', serverData.menuItems, (sMenu, localAll) =>
+    localAll.find((lm) => sMenu.name && lm.name === sMenu.name) ||
+    localAll.find((lm) => sMenu.id && lm.id === sMenu.id)
+  );
+
+  // 6. Cash Closures
+  await syncTableChronologically('cashClosures', serverData.cashClosures, (sClosure, localAll) =>
+    localAll.find((lc) => sClosure.dateLabel && lc.dateLabel === sClosure.dateLabel) ||
+    localAll.find((lc) => sClosure.id && lc.id === sClosure.id)
+  );
+
+  // 7. Kitchen Productions
+  await syncTableChronologically('kitchenProductions', serverData.kitchenProductions, (sKp, localAll) =>
+    localAll.find((lk) => sKp.batchNumber && lk.batchNumber === sKp.batchNumber) ||
+    localAll.find((lk) => sKp.id && lk.id === sKp.id)
+  );
+
+  // 8. Inventory Transactions
+  await syncTableChronologically('inventoryTransactions', serverData.inventoryTransactions, (sTx, localAll) =>
+    localAll.find((lt) => sTx.id && lt.id === sTx.id)
+  );
+
+  // 9. Raw Materials, Production Recipes, Bank Accounts, Persons, Cheques, Accounts, AppUsers
+  await syncTableChronologically('rawMaterials', serverData.rawMaterials, (sMat, localAll) =>
+    localAll.find((lm) => sMat.name && lm.name === sMat.name) ||
+    localAll.find((lm) => sMat.id && lm.id === sMat.id)
+  );
+  await syncTableChronologically('productionRecipes', serverData.productionRecipes, (sRec, localAll) =>
+    localAll.find((lr) => sRec.menuItemId !== undefined && lr.menuItemId === sRec.menuItemId) ||
+    localAll.find((lr) => sRec.menuItemName && lr.menuItemName === sRec.menuItemName) ||
+    localAll.find((lr) => sRec.id && lr.id === sRec.id)
+  );
+  await syncTableChronologically('bankAccounts', serverData.bankAccounts, (sBank, localAll) =>
+    localAll.find(
+      (lb) =>
+        sBank.bankName && lb.bankName === sBank.bankName && (!sBank.cardNumber || lb.cardNumber === sBank.cardNumber)
+    ) || localAll.find((lb) => sBank.id && lb.id === sBank.id)
+  );
+  await syncTableChronologically('persons', serverData.persons, (sPerson, localAll) =>
+    localAll.find((lp) => sPerson.name && lp.name === sPerson.name) ||
+    localAll.find((lp) => sPerson.id && lp.id === sPerson.id)
+  );
+  await syncTableChronologically('cheques', serverData.cheques, (sChq, localAll) =>
+    localAll.find((lc) => sChq.chequeNumber && lc.chequeNumber === sChq.chequeNumber) ||
+    localAll.find((lc) => sChq.id && lc.id === sChq.id)
+  );
+  await syncTableChronologically('accounts', serverData.accounts, (sAcc, localAll) =>
+    localAll.find((la) => sAcc.code && String(la.code) === String(sAcc.code)) ||
+    localAll.find((la) => !sAcc.code && sAcc.id && la.id === sAcc.id)
+  );
+  await syncTableChronologically('fiscalYears', serverData.fiscalYears, (sFy, localAll) =>
+    localAll.find((lf) => sFy.code && String(lf.code) === String(sFy.code)) ||
+    localAll.find((lf) => sFy.id && lf.id === sFy.id)
+  );
+  await syncTableChronologically('appUsers', serverData.appUsers, (sUser, localAll) =>
+    localAll.find(
+      (lu) =>
+        sUser.username &&
+        lu.username &&
+        String(lu.username).trim().toLowerCase() === String(sUser.username).trim().toLowerCase()
+    ) || localAll.find((lu) => !sUser.username && sUser.id && lu.id === sUser.id)
+  );
 
   // 10. Settings: compare timestamps so newest settings win, deduplicate singleton row, and protect bot credentials
   if (Array.isArray(serverData.settings) && serverData.settings.length > 0) {
@@ -1342,13 +1258,9 @@ export async function mergeServerDataIntoDexie(
 /**
  * Pulls the database state from the central server into local Dexie.
  */
-export async function pullFromCentralServer(
-  isStartup: boolean = false,
-  bypassPushLock: boolean = false
-): Promise<boolean> {
-  if (isApplyingRemoteChange || isBulkMutationInProgress || isPullInFlight) return false;
-  if (!bypassPushLock && isPushInFlight) return false;
-  if (!isStartup && !bypassPushLock && (hasPendingPush || pendingForceOverwrite)) return false;
+export async function pullFromCentralServer(isStartup: boolean = false): Promise<boolean> {
+  if (isApplyingRemoteChange || isBulkMutationInProgress || isPullInFlight || isPushInFlight) return false;
+  if (!isStartup && (hasPendingPush || pendingForceOverwrite)) return false;
 
   const baseUrl = resolveEffectiveServerUrl();
   let token = await getAuthToken();
@@ -1392,8 +1304,8 @@ export async function pullFromCentralServer(
     const payload = await res.json();
     updateServerTimeOffset(payload.serverTimeMs);
 
-    // If a local write or bulk mutation started while fetch was in flight (and not bypassing for conflict merge), skip stale pull overwrite
-    if (!isStartup && !bypassPushLock && (hasPendingPush || pendingForceOverwrite || isBulkMutationInProgress || isPushInFlight)) {
+    // If a local write or bulk mutation started while fetch was in flight, do not overwrite local state with stale pull data
+    if (!isStartup && (hasPendingPush || pendingForceOverwrite || isBulkMutationInProgress || isPushInFlight)) {
       return false;
     }
 
@@ -1425,7 +1337,7 @@ export async function pullFromCentralServer(
     notifyListeners();
 
     // If a local change occurred while pull was in flight or unsynced local records were detected, push immediately!
-    if (!bypassPushLock && (hasPendingPush || pendingForceOverwrite) && !isPushInFlight && !isBulkMutationInProgress) {
+    if ((hasPendingPush || pendingForceOverwrite) && !isPushInFlight && !isBulkMutationInProgress) {
       setTimeout(() => {
         pushToCentralServer(pendingForceOverwrite);
       }, 20);
@@ -1522,11 +1434,8 @@ export async function pushToCentralServer(isInitialSeed: boolean = false): Promi
 
   activePushPromise = (async (): Promise<boolean> => {
     let pushedSuccessfully = false;
-    let shouldRetryAfterConflict = false;
     const useForceOverwrite = isInitialSeed || pendingForceOverwrite;
     pendingForceOverwrite = false;
-    const pushStartEpoch = localMutationEpoch;
-
     try {
       hasPendingPush = false;
       const baseUrl = resolveEffectiveServerUrl();
@@ -1566,7 +1475,7 @@ export async function pushToCentralServer(isInitialSeed: boolean = false): Promi
 
       if (totalMeaningful === 0 && !hasDeletions && !useForceOverwrite) {
         clearDirtyStateAfterSuccessfulPush();
-        await pullFromCentralServer(true, true);
+        await pullFromCentralServer(true);
         return true;
       }
 
@@ -1585,58 +1494,45 @@ export async function pushToCentralServer(isInitialSeed: boolean = false): Promi
       const shouldUseCompact = !useForceOverwrite && clientRevBeforePush > 0 && jsonString.length > 1_500_000;
       const payloadData = shouldUseCompact ? buildCompactDeltaPayload(fullData, false) : fullData;
 
-      const sendSyncRequest = async (authTok: string, dataBody: any) => {
-        return await fetch(`${baseUrl}/api/db/sync`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-            Authorization: `Bearer ${authTok}`,
-          },
-          body: JSON.stringify({
-            data: dataBody,
-            isInitialSeed: useForceOverwrite,
-            forceOverwrite: useForceOverwrite,
-            clientRevision: currentSyncState.localRevision,
-            timestamp: new Date(getNetworkNow()).toISOString(),
-          }),
-        });
+      const syncHeaders = {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${token}`,
       };
 
-      let res = await sendSyncRequest(token, payloadData);
-
-      if (res.status === 401) {
-        const refreshed = await tryRefreshTerminalSessionIfAllowed(baseUrl);
-        if (refreshed) {
-          token = refreshed;
-          res = await sendSyncRequest(refreshed, payloadData);
-        }
-        if (res.status === 401) {
-          hasPendingPush = true;
-          savePersistedDirtyState();
-          currentSyncState.lastError = 'نیاز به ورود مجدد برای ثبت تغییرات روی سرور است.';
-          return false;
-        }
-      }
+      let res = await fetch(`${baseUrl}/api/db/sync`, {
+        method: 'POST',
+        headers: syncHeaders,
+        body: JSON.stringify({
+          data: payloadData,
+          isInitialSeed: useForceOverwrite,
+          forceOverwrite: useForceOverwrite,
+          clientRevision: clientRevBeforePush,
+          timestamp: new Date(getNetworkNow()).toISOString(),
+        }),
+      });
 
       // Automatic fallback if upstream proxy returned 413 Payload Too Large
       if (res.status === 413) {
         const ultraCompactData = buildCompactDeltaPayload(fullData, true);
-        res = await sendSyncRequest(token, ultraCompactData);
+        res = await fetch(`${baseUrl}/api/db/sync`, {
+          method: 'POST',
+          headers: syncHeaders,
+          body: JSON.stringify({
+            data: ultraCompactData,
+            isInitialSeed: useForceOverwrite,
+            forceOverwrite: useForceOverwrite,
+            clientRevision: clientRevBeforePush,
+            timestamp: new Date(getNetworkNow()).toISOString(),
+          }),
+        });
       }
 
       if (res.status === 409) {
         const result = await res.json().catch(() => ({}));
         console.warn('Sync Conflict (Outdated Client):', result.error || 'Server reset or updated');
-        hasPendingPush = true;
-        savePersistedDirtyState();
-        const pulled = await pullFromCentralServer(false, true);
-        if (pulled) {
-          shouldRetryAfterConflict = true;
-          currentSyncState.lastError = null;
-        } else {
-          currentSyncState.lastError = 'همگام‌سازی مجدد با سرور مرکزی در حال انجام است.';
-        }
+        currentSyncState.lastError = 'داده‌های این دستگاه با آخرین وضعیت سرور مرکزی همگام‌سازی شد.';
+        await pullFromCentralServer(false);
         return false;
       }
 
@@ -1648,17 +1544,12 @@ export async function pushToCentralServer(isInitialSeed: boolean = false): Promi
       updateServerTimeOffset(result.serverTimeMs);
 
       if (result.isOutdated) {
-        hasPendingPush = true;
-        savePersistedDirtyState();
-        const pulled = await pullFromCentralServer(false, true);
-        if (pulled) {
-          shouldRetryAfterConflict = true;
-        }
+        await pullFromCentralServer(false);
         return false;
       }
 
       if (result.ok) {
-        const nextRev = Number(result.rev ?? result.state?.rev) || currentSyncState.localRevision + 1;
+        const nextRev = Number(result.rev ?? result.state?.rev) || clientRevBeforePush + 1;
         currentSyncState.localRevision = nextRev;
         currentSyncState.serverRevision = nextRev;
         currentSyncState.lastSyncTime = new Date();
@@ -1676,12 +1567,15 @@ export async function pushToCentralServer(isInitialSeed: boolean = false): Promi
         }
         savePersistedKnownSyncedKeys();
 
-        const hasNewerMutations =
-          localMutationEpoch > pushStartEpoch || hasPendingPush || pendingForceOverwrite || isBulkMutationInProgress;
-
         // Only apply merged server data if no newer local write or bulk mutation occurred while push was in flight
         const mergedServerData = result.data || result.state?.data;
-        if (result.merged && mergedServerData && !hasNewerMutations) {
+        if (
+          result.merged &&
+          mergedServerData &&
+          !hasPendingPush &&
+          !pendingForceOverwrite &&
+          !isBulkMutationInProgress
+        ) {
           isApplyingRemoteChange = true;
           try {
             await mergeServerDataIntoDexie(mergedServerData, false);
@@ -1690,11 +1584,8 @@ export async function pushToCentralServer(isInitialSeed: boolean = false): Promi
           }
         }
 
-        if (!hasNewerMutations) {
+        if (!hasPendingPush && !pendingForceOverwrite && !isBulkMutationInProgress) {
           clearDirtyStateAfterSuccessfulPush();
-        } else {
-          hasPendingPush = true;
-          savePersistedDirtyState();
         }
         pushedSuccessfully = true;
 
@@ -1721,11 +1612,11 @@ export async function pushToCentralServer(isInitialSeed: boolean = false): Promi
       currentSyncState.isSyncing = isPullInFlight;
       notifyListeners();
 
-      const hasMoreToPush = localMutationEpoch > pushStartEpoch || hasPendingPush || pendingForceOverwrite;
-      if ((shouldRetryAfterConflict || (hasMoreToPush && pushedSuccessfully)) && !isBulkMutationInProgress) {
+      // If another local write happened while this push was in flight, immediately run another push!
+      if ((hasPendingPush || pendingForceOverwrite) && pushedSuccessfully && !isBulkMutationInProgress) {
         setTimeout(() => {
           pushToCentralServer(pendingForceOverwrite);
-        }, 25);
+        }, 50);
       }
     }
   })();
@@ -1774,59 +1665,13 @@ export async function pushSettingsFast(settingsObj: Record<string, any>): Promis
       6000
     );
 
-    if (res.status === 401) {
-      const refreshed = await tryRefreshTerminalSessionIfAllowed(baseUrl);
-      if (refreshed) {
-        const retryRes = await fetchWithTimeout(
-          `${baseUrl}/api/db/settings`,
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Accept: 'application/json',
-              Authorization: `Bearer ${refreshed}`,
-            },
-            body: JSON.stringify({
-              settings: settingsObj,
-              clientRevision: currentSyncState.localRevision,
-            }),
-          },
-          6000
-        );
-        if (retryRes.ok) {
-          const retryJson = await retryRes.json();
-          updateServerTimeOffset(retryJson.serverTimeMs);
-          const nextRev = Number(retryJson.rev) || currentSyncState.localRevision + 1;
-          currentSyncState.localRevision = nextRev;
-          currentSyncState.serverRevision = nextRev;
-          currentSyncState.lastSyncTime = new Date();
-          currentSyncState.lastError = null;
-          currentSyncState.isOnline = true;
-          delete dirtyRecordKeys['settings'];
-          delete dirtyRecordsCache['settings'];
-          dirtyTables.delete('settings');
-          if (dirtyTables.size === 0 && Object.keys(dirtyRecordKeys).length === 0) {
-            hasPendingPush = false;
-            lastSuccessfulPushMs = getNetworkNow();
-          }
-          savePersistedDirtyState();
-          notifyListeners();
-          return true;
-        }
-      }
-      hasPendingPush = true;
-      dirtyTables.add('settings');
-      savePersistedDirtyState();
-      return false;
-    }
-
     if (res.status === 404) {
       return await pushToCentralServer(false);
     }
 
     if (res.status === 409) {
-      await pullFromCentralServer(false, true);
-      return await pushToCentralServer(false);
+      await pullFromCentralServer(false);
+      return false;
     }
 
     if (!res.ok) {
@@ -1844,7 +1689,6 @@ export async function pushSettingsFast(settingsObj: Record<string, any>): Promis
     currentSyncState.isOnline = true;
 
     delete dirtyRecordKeys['settings'];
-    delete dirtyRecordsCache['settings'];
     dirtyTables.delete('settings');
     if (dirtyTables.size === 0 && Object.keys(dirtyRecordKeys).length === 0) {
       hasPendingPush = false;
@@ -1868,13 +1712,12 @@ export async function pushSettingsFast(settingsObj: Record<string, any>): Promis
 }
 
 /**
- * Triggers an immediate (30ms debounced) push to central server whenever a local user creates,
+ * Triggers a fast debounced push (180ms) to central server whenever a local user creates,
  * edits, or deletes any record.
  */
 export function notifyDataChanged() {
   if (isApplyingRemoteChange) return;
 
-  localMutationEpoch += 1;
   hasPendingPush = true;
   if (isBulkMutationInProgress) return;
 
@@ -1883,66 +1726,7 @@ export function notifyDataChanged() {
     if (!isBulkMutationInProgress) {
       pushToCentralServer(pendingForceOverwrite);
     }
-  }, 30);
-}
-
-/**
- * Synchronously flushes cached dirty records & tombstones with fetch({ keepalive: true })
- * before the tab/window closes and clears the in-memory session token.
- */
-export function flushPendingSyncOnClose(syncAuthToken?: string | null): void {
-  try {
-    const token = syncAuthToken || '';
-    if (!token) return;
-    if (syncDebounceTimer) {
-      clearTimeout(syncDebounceTimer);
-      syncDebounceTimer = null;
-    }
-
-    const deltaPayload: Record<string, any> = {};
-    let hasDelta = false;
-    for (const [tableName, recMap] of Object.entries(dirtyRecordsCache)) {
-      if (recMap && recMap.size > 0) {
-        deltaPayload[tableName] = Array.from(recMap.values());
-        hasDelta = true;
-      }
-    }
-    const hasDeletions = Object.keys(localDeletedRecords).some(
-      (k) => Object.keys(localDeletedRecords[k] || {}).length > 0
-    );
-    if (!hasDelta && !hasDeletions && !hasPendingPush) return;
-    if (!hasDelta && !hasDeletions) {
-      void pushToCentralServer(pendingForceOverwrite);
-      return;
-    }
-
-    deltaPayload.deletedRecordsV3 = localDeletedRecords;
-    const bodyStr = JSON.stringify({
-      data: deltaPayload,
-      isInitialSeed: false,
-      forceOverwrite: false,
-      clientRevision: currentSyncState.localRevision,
-      timestamp: new Date(getNetworkNow()).toISOString(),
-    });
-    if (bodyStr.length > 60_000) {
-      void pushToCentralServer(pendingForceOverwrite);
-      return;
-    }
-
-    const baseUrl = resolveEffectiveServerUrl();
-    fetch(`${baseUrl}/api/db/sync`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: bodyStr,
-      keepalive: true,
-    }).catch(() => {});
-  } catch {
-    // ignore close errors
-  }
+  }, 180);
 }
 
 /**
@@ -2480,7 +2264,7 @@ export function saveServerLanIpPreference(ip: string) {
  * Triggers an immediate automatic server-side backup into the default backup folder
  * (Windows: Documents\Arka_POS_Backups and data\backups; Linux: data/backups) when the window/app closes.
  */
-export function triggerCloseAutoBackup(syncAuthToken?: string | null): void {
+export function triggerCloseAutoBackup(): void {
   try {
     const baseUrl = resolveEffectiveServerUrl();
     const endpoint = `${baseUrl}/api/db/backup-on-close`;
@@ -2488,18 +2272,6 @@ export function triggerCloseAutoBackup(syncAuthToken?: string | null): void {
       reason: 'app_close',
       timestamp: new Date().toISOString(),
     });
-    if (syncAuthToken) {
-      fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${syncAuthToken}`,
-        },
-        body,
-        keepalive: true,
-      }).catch(() => {});
-      return;
-    }
     getAuthToken()
       .then((token) => {
         if (!token) return;

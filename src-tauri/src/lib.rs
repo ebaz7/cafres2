@@ -1199,7 +1199,7 @@ fn handle_http_client(mut stream: TcpStream, shared_state: Arc<Mutex<AppServerSt
             drop(guard);
             let s_obj = data.get("settings").and_then(|v| v.as_array()).and_then(|a| a.first());
             let restaurant_name = s_obj.and_then(|o| o.get("restaurantName")).and_then(|v| v.as_str()).unwrap_or("رستوران و سلف سرویس آرکا");
-            let req_login = s_obj.and_then(|o| o.get("requireLoginOnStart")).and_then(|v| v.as_bool()).unwrap_or(true);
+            let req_login = s_obj.and_then(|o| o.get("requireLoginOnStart")).and_then(|v| v.as_bool()).unwrap_or(false);
             let users_list: Vec<Value> = data
                 .get("appUsers")
                 .and_then(|v| v.as_array())
@@ -1218,11 +1218,6 @@ fn handle_http_client(mut stream: TcpStream, shared_state: Arc<Mutex<AppServerSt
                         .collect()
                 })
                 .unwrap_or_default();
-            let req_login = !users_list.is_empty()
-                || s_obj
-                    .and_then(|o| o.get("requireLoginOnStart"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
             send_json_response(
                 &mut stream,
                 200,
@@ -1241,101 +1236,35 @@ fn handle_http_client(mut stream: TcpStream, shared_state: Arc<Mutex<AppServerSt
             };
             let data = guard.db_state.get("data").cloned().unwrap_or_else(|| json!({}));
             drop(guard);
-            let users_arr: Vec<Value> = data
-                .get("appUsers")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter(|u| u.get("isActive").and_then(|v| v.as_bool()).unwrap_or(true))
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !users_arr.is_empty() {
-                send_json_response(
-                    &mut stream,
-                    401,
-                    &json!({
-                        "ok": false,
-                        "requirePin": true,
-                        "error": "ورود با نام کاربری و رمز عبور الزامی است."
-                    }),
-                );
-            } else {
-                let bootstrap_user = json!({
-                    "id": 0,
-                    "username": "admin",
-                    "fullName": "مدیر کل سیستم",
-                    "roleLabel": "مدیر کل",
-                    "isAdmin": true,
-                    "permissions": []
-                });
-                send_json_response(
-                    &mut stream,
-                    200,
-                    &json!({
-                        "ok": true,
-                        "token": format!("arka-local-{}", now_ms()),
-                        "user": bootstrap_user,
-                    }),
-                );
-            }
+            let users_arr = data.get("appUsers").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let admin_user = users_arr.iter().find(|u| u.get("isAdmin").and_then(|v| v.as_bool()).unwrap_or(false)).or_else(|| users_arr.first()).cloned().unwrap_or_else(|| {
+                json!({ "id": 1, "username": "admin", "fullName": "مدیر کل سیستم", "roleLabel": "مدیر کل", "isAdmin": true, "permissions": [] })
+            });
+            send_json_response(
+                &mut stream,
+                200,
+                &json!({
+                    "ok": true,
+                    "token": format!("arka-local-{}", now_ms()),
+                    "user": admin_user,
+                }),
+            );
         }
         ("POST", "/api/auth/pin-login") => {
-            let norm_pin = |raw: &str| -> String {
-                raw.chars()
-                    .filter_map(|ch| match ch {
-                        '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}' => None,
-                        '۰'..='۹' => char::from_u32('0' as u32 + (ch as u32 - '۰' as u32)),
-                        '٠'..='٩' => char::from_u32('0' as u32 + (ch as u32 - '٠' as u32)),
-                        '０'..='９' => char::from_u32('0' as u32 + (ch as u32 - '０' as u32)),
-                        _ => Some(ch),
-                    })
-                    .collect::<String>()
-                    .trim()
-                    .to_string()
-            };
             let parsed: Value = serde_json::from_slice(body_bytes).unwrap_or_else(|_| json!({}));
-            let entered_pin = norm_pin(parsed.get("pin").and_then(|v| v.as_str()).unwrap_or(""));
+            let entered_pin = parsed.get("pin").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
             let username = parsed.get("username").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase();
-            let target_id = parsed.get("userId").and_then(|v| v.as_i64());
             let guard = match shared_state.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
             let data = guard.db_state.get("data").cloned().unwrap_or_else(|| json!({}));
             drop(guard);
-            let users_arr: Vec<Value> = data
-                .get("appUsers")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter(|u| u.get("isActive").and_then(|v| v.as_bool()).unwrap_or(true))
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-            let target = if !username.is_empty() {
-                users_arr
-                    .iter()
-                    .find(|u| u.get("username").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase() == username)
-                    .cloned()
-            } else {
-                target_id
-                    .and_then(|tid| users_arr.iter().find(|u| u.get("id").and_then(|v| v.as_i64()) == Some(tid)).cloned())
-            };
-            let matched = target.filter(|u| {
-                if entered_pin.is_empty() {
-                    return false;
-                }
-                let u_pin = norm_pin(u.get("pin").and_then(|v| v.as_str()).unwrap_or(""));
-                if !u_pin.is_empty() {
-                    u_pin == entered_pin
-                } else {
-                    let is_admin = u.get("isAdmin").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let u_name = u.get("username").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase();
-                    is_admin && u_name == "admin" && entered_pin == "1234"
-                }
+            let users_arr = data.get("appUsers").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let matched = users_arr.into_iter().find(|u| {
+                let u_name = u.get("username").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase();
+                let u_pin = u.get("pin").and_then(|v| v.as_str()).unwrap_or("").trim();
+                (username.is_empty() || u_name == username) && !entered_pin.is_empty() && u_pin == entered_pin
             });
             if let Some(u) = matched {
                 send_json_response(
@@ -1350,10 +1279,10 @@ fn handle_http_client(mut stream: TcpStream, shared_state: Arc<Mutex<AppServerSt
             } else {
                 send_json_response(
                     &mut stream,
-                    401,
+                    400,
                     &json!({
                         "ok": false,
-                        "error": "نام کاربری یا رمز عبور / کد پین وارد شده صحیح نیست."
+                        "error": "رمز عبور / کد پین وارد شده صحیح نیست."
                     }),
                 );
             }
