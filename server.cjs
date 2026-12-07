@@ -3105,6 +3105,9 @@ const server = http.createServer((req, res) => {
         res.writeHead(404, {
           'Content-Type': 'text/plain; charset=utf-8',
           'Cache-Control': 'no-cache, no-store, must-revalidate, max-age=0',
+          'CDN-Cache-Control': 'no-store',
+          'Cloudflare-CDN-Cache-Control': 'no-store',
+          'Surrogate-Control': 'no-store',
         });
         res.end('Asset Not Found');
         return;
@@ -3125,6 +3128,9 @@ const server = http.createServer((req, res) => {
         res.writeHead(200, {
           'Content-Type': contentType,
           'Cache-Control': 'no-cache, no-store, must-revalidate, max-age=0',
+          'CDN-Cache-Control': 'no-store',
+          'Cloudflare-CDN-Cache-Control': 'no-store',
+          'Surrogate-Control': 'no-store',
           'Pragma': 'no-cache',
           'Expires': '0',
         });

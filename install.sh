@@ -2059,9 +2059,18 @@ update_app_post_pull() {
             apt-get install -y nodejs npm || true
         fi
         export NODE_OPTIONS="--max-old-space-size=1536"
-        if ! (install_npm_dependencies "web" && npm run build); then
-            echo "[!] WARNING: Frontend build failed! Previous dist/ may still be active."
+        rm -rf /tmp/arka_dist_prev_backup 2>/dev/null || true
+        if [ -d "$INSTALL_DIR/dist" ]; then
+            cp -rf "$INSTALL_DIR/dist" /tmp/arka_dist_prev_backup 2>/dev/null || true
         fi
+        if ! (install_npm_dependencies "web" && npm run build) || [ ! -f "$INSTALL_DIR/dist/index.html" ]; then
+            echo "[!] WARNING: Frontend build failed! Restoring previous working dist/..."
+            if [ -d "/tmp/arka_dist_prev_backup" ] && [ -f "/tmp/arka_dist_prev_backup/index.html" ]; then
+                rm -rf "$INSTALL_DIR/dist" 2>/dev/null || true
+                cp -rf /tmp/arka_dist_prev_backup "$INSTALL_DIR/dist" 2>/dev/null || true
+            fi
+        fi
+        rm -rf /tmp/arka_dist_prev_backup 2>/dev/null || true
     fi
 
     local SERVER_IP

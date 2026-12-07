@@ -19,18 +19,42 @@
   </head>
   <body style="margin:0;background:#0f172a;color:#f8fafc;font-family:Tahoma,sans-serif;">
     <div id="root">
-      <div id="arka-boot-fallback" style="min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center;direction:rtl;">
+      <div id="arka-boot-fallback" style="position:fixed;inset:0;z-index:9999;background:#0f172a;color:#f8fafc;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center;direction:rtl;">
         <div style="width:52px;height:52px;border-radius:16px;background:rgba(20,184,166,0.18);border:1px solid rgba(20,184,166,0.45);display:flex;align-items:center;justify-content:center;font-weight:900;font-size:22px;color:#2dd4bf;margin-bottom:14px;">آ</div>
-        <div id="arka-boot-title" style="font-size:15px;font-weight:800;margin-bottom:6px;">در حال بارگذاری سامانه آرکا...</div>
-        <div id="arka-boot-desc" style="font-size:12px;color:#94a3b8;max-width:320px;line-height:1.7;">لطفاً چند لحظه صبر کنید. در صورت تغییر نسخه، فایل‌های جدید به صورت خودکار دریافت می‌شوند.</div>
+        <div id="arka-boot-title" style="font-size:15px;font-weight:800;color:#f8fafc;margin-bottom:6px;">در حال بارگذاری سامانه آرکا...</div>
+        <div id="arka-boot-desc" style="font-size:12px;color:#cbd5e1;max-width:360px;line-height:1.7;">لطفاً چند لحظه صبر کنید. در صورت تغییر نسخه، فایل‌های جدید به صورت خودکار دریافت می‌شوند.</div>
         <button id="arka-boot-retry" type="button" style="display:none;margin-top:16px;padding:10px 18px;border-radius:12px;border:0;background:#0d9488;color:#fff;font-weight:800;font-size:12px;cursor:pointer;">پاکسازی کش و بارگذاری مجدد</button>
       </div>
     </div>
     <script>
       (function () {
         var recovered = false;
-        function clearCachesAndReload(forceUi) {
-          if (recovered) return;
+        var lastBootError = '';
+        function showBootError(errText) {
+          var titleEl = document.getElementById('arka-boot-title');
+          var descEl = document.getElementById('arka-boot-desc');
+          var btnEl = document.getElementById('arka-boot-retry');
+          if (titleEl) titleEl.textContent = 'خطا در دریافت فایل‌های نسخه جدید';
+          if (descEl) {
+            descEl.textContent = errText
+              ? 'جزئیات خطا: ' + errText
+              : 'ممکن است کش قدیمی مرورگر مانع بارگذاری شده باشد. دکمه زیر را بزنید یا Ctrl+F5 را فشار دهید.';
+          }
+          if (btnEl) {
+            btnEl.style.display = 'inline-block';
+            btnEl.onclick = function () {
+              try { sessionStorage.removeItem('arka_auto_recover_once'); } catch (e) {}
+              window.location.replace(window.location.pathname + '?_v=' + Date.now());
+            };
+          }
+        }
+        function clearCachesAndReload(forceUi, errText) {
+          if (errText && !lastBootError) lastBootError = errText;
+          if (window.__ARKA_APP_MOUNTED__) return;
+          if (recovered) {
+            showBootError(lastBootError);
+            return;
+          }
           recovered = true;
           var tasks = [];
           try {
@@ -59,29 +83,29 @@
             return;
           }
           Promise.allSettled(tasks).finally(function () {
-            var titleEl = document.getElementById('arka-boot-title');
-            var descEl = document.getElementById('arka-boot-desc');
-            var btnEl = document.getElementById('arka-boot-retry');
-            if (titleEl) titleEl.textContent = 'خطا در دریافت فایل‌های نسخه جدید';
-            if (descEl) descEl.textContent = 'ممکن است کش قدیمی مرورگر مانع بارگذاری شده باشد. دکمه زیر را بزنید یا Ctrl+F5 را فشار دهید.';
-            if (btnEl) {
-              btnEl.style.display = 'inline-block';
-              btnEl.onclick = function () {
-                try { sessionStorage.removeItem(key); } catch (e) {}
-                window.location.replace(window.location.pathname + '?_v=' + Date.now());
-              };
-            }
+            showBootError(lastBootError);
           });
         }
         window.addEventListener('error', function (ev) {
+          if (window.__ARKA_APP_MOUNTED__) return;
           var target = ev && ev.target;
           if (target && (target.tagName === 'SCRIPT' || target.tagName === 'LINK')) {
-            clearCachesAndReload(false);
+            clearCachesAndReload(false, 'عدم بارگذاری فایل ' + (target.src || target.href || target.tagName));
+            return;
+          }
+          if (ev && ev.message) {
+            clearCachesAndReload(false, ev.message);
           }
         }, true);
+        window.addEventListener('unhandledrejection', function (ev) {
+          if (window.__ARKA_APP_MOUNTED__) return;
+          var reason = ev && ev.reason;
+          var msg = (reason && reason.message) ? reason.message : String(reason || '');
+          if (msg) clearCachesAndReload(false, msg);
+        });
         setTimeout(function () {
-          if (document.getElementById('arka-boot-fallback')) {
-            clearCachesAndReload(false);
+          if (!window.__ARKA_APP_MOUNTED__ && document.getElementById('arka-boot-fallback')) {
+            clearCachesAndReload(false, lastBootError);
           }
         }, 6000);
       })();

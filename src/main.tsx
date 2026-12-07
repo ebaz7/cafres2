@@ -25,10 +25,19 @@ try {
   // ignore storage errors
 }
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <ErrorBoundary>
-      <App />
-    </ErrorBoundary>
-  </StrictMode>,
-);
+const rootEl = document.getElementById('root');
+if (rootEl) {
+  try {
+    (window as any).__ARKA_APP_MOUNTED__ = true;
+    createRoot(rootEl).render(
+      <StrictMode>
+        <ErrorBoundary>
+          <App />
+        </ErrorBoundary>
+      </StrictMode>
+    );
+  } catch (err: any) {
+    (window as any).__ARKA_APP_MOUNTED__ = false;
+    console.error('Arka mount error:', err);
+  }
+}

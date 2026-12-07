@@ -1,4 +1,5 @@
 import { asc, count, eq, inArray, sql } from 'drizzle-orm';
+import { Pool } from 'pg';
 import { db } from './index.ts';
 import {
   accounts,
@@ -112,54 +113,225 @@ function getCanonicalKey(tableName: string, item: any): string {
   }
 }
 
-export async function ensurePostgresFiscalSchema(): Promise<void> {
-  try {
-    await db.execute(
-      sql.raw(`
-        CREATE TABLE IF NOT EXISTS "fiscal_years" (
-          "id" serial PRIMARY KEY,
-          "code" text NOT NULL,
-          "title" text NOT NULL,
-          "start_date" timestamp NOT NULL,
-          "end_date" timestamp NOT NULL,
-          "status" text NOT NULL DEFAULT 'open',
-          "is_closed" boolean NOT NULL DEFAULT false,
-          "closed_at" timestamp,
-          "closing_cutoff_date" timestamp,
-          "closed_by_name" text,
-          "closing_temp_voucher_id" integer,
-          "closing_temp_voucher_number" integer,
-          "closing_final_voucher_id" integer,
-          "closing_final_voucher_number" integer,
-          "opening_voucher_id" integer,
-          "opening_voucher_number" integer,
-          "next_fiscal_year_id" integer,
-          "previous_fiscal_year_id" integer,
-          "closing_summary" jsonb,
-          "notes" text,
-          "created_at" timestamp NOT NULL DEFAULT now(),
-          "updated_at" timestamp DEFAULT now(),
-          "updated_at_ms" bigint NOT NULL DEFAULT 1
-        );
-      `)
-    );
-    const tables = [
-      'orders',
-      'journal_vouchers',
-      'cheques',
-      'inventory_transactions',
-      'kitchen_productions',
-      'cash_closures',
-    ];
-    for (const tbl of tables) {
-      await db.execute(
-        sql.raw(`ALTER TABLE "${tbl}" ADD COLUMN IF NOT EXISTS "fiscal_year_id" integer;`)
+let _schemaEnsurePromise: Promise<void> | null = null;
+let _schemaVerifiedOnce = false;
+
+const REQUIRED_TABLE_DDLS: Array<{ table: string; ddl: string }> = [
+  {
+    table: 'fiscal_years',
+    ddl: `
+      CREATE TABLE IF NOT EXISTS "fiscal_years" (
+        "id" serial PRIMARY KEY,
+        "code" text NOT NULL,
+        "title" text NOT NULL,
+        "start_date" timestamp NOT NULL,
+        "end_date" timestamp NOT NULL,
+        "status" text NOT NULL DEFAULT 'open',
+        "is_closed" boolean NOT NULL DEFAULT false,
+        "closed_at" timestamp,
+        "closing_cutoff_date" timestamp,
+        "closed_by_name" text,
+        "closing_temp_voucher_id" integer,
+        "closing_temp_voucher_number" integer,
+        "closing_final_voucher_id" integer,
+        "closing_final_voucher_number" integer,
+        "opening_voucher_id" integer,
+        "opening_voucher_number" integer,
+        "next_fiscal_year_id" integer,
+        "previous_fiscal_year_id" integer,
+        "closing_summary" jsonb,
+        "notes" text,
+        "created_at" timestamp NOT NULL DEFAULT now(),
+        "updated_at" timestamp DEFAULT now(),
+        "updated_at_ms" bigint NOT NULL DEFAULT 1
       );
+    `,
+  },
+  {
+    table: 'sync_tombstones',
+    ddl: `
+      CREATE TABLE IF NOT EXISTS "sync_tombstones" (
+        "table_name" text NOT NULL,
+        "record_key" text NOT NULL,
+        "deleted_at_ms" bigint NOT NULL,
+        PRIMARY KEY ("table_name", "record_key")
+      );
+    `,
+  },
+  {
+    table: 'db_meta',
+    ddl: `
+      CREATE TABLE IF NOT EXISTS "db_meta" (
+        "key" text PRIMARY KEY,
+        "rev" integer NOT NULL DEFAULT 1,
+        "last_raw_reset_rev" integer NOT NULL DEFAULT 0,
+        "updated_at" timestamp DEFAULT now()
+      );
+    `,
+  },
+];
+
+const REQUIRED_COLUMNS: Array<{ table: string; column: string; typeSql: string }> = [
+  { table: 'orders', column: 'self_service_half_price_guests', typeSql: 'integer' },
+  { table: 'orders', column: 'self_service_half_price_unit_price', typeSql: 'bigint' },
+  { table: 'orders', column: 'cogs_amount', typeSql: 'bigint' },
+  { table: 'orders', column: 'fiscal_year_id', typeSql: 'integer' },
+  { table: 'orders', column: 'updated_at', typeSql: 'timestamp DEFAULT now()' },
+  { table: 'orders', column: 'updated_at_ms', typeSql: 'bigint NOT NULL DEFAULT 1' },
+  { table: 'journal_vouchers', column: 'salary_period_key', typeSql: 'text' },
+  { table: 'journal_vouchers', column: 'fiscal_year_id', typeSql: 'integer' },
+  { table: 'journal_vouchers', column: 'updated_at', typeSql: 'timestamp DEFAULT now()' },
+  { table: 'journal_vouchers', column: 'updated_at_ms', typeSql: 'bigint NOT NULL DEFAULT 1' },
+  { table: 'cheques', column: 'fiscal_year_id', typeSql: 'integer' },
+  { table: 'cheques', column: 'updated_at', typeSql: 'timestamp DEFAULT now()' },
+  { table: 'cheques', column: 'updated_at_ms', typeSql: 'bigint NOT NULL DEFAULT 1' },
+  { table: 'inventory_transactions', column: 'fiscal_year_id', typeSql: 'integer' },
+  { table: 'inventory_transactions', column: 'updated_at', typeSql: 'timestamp DEFAULT now()' },
+  { table: 'inventory_transactions', column: 'updated_at_ms', typeSql: 'bigint NOT NULL DEFAULT 1' },
+  { table: 'kitchen_productions', column: 'fiscal_year_id', typeSql: 'integer' },
+  { table: 'kitchen_productions', column: 'updated_at', typeSql: 'timestamp DEFAULT now()' },
+  { table: 'kitchen_productions', column: 'updated_at_ms', typeSql: 'bigint NOT NULL DEFAULT 1' },
+  { table: 'cash_closures', column: 'fiscal_year_id', typeSql: 'integer' },
+  { table: 'cash_closures', column: 'updated_at', typeSql: 'timestamp DEFAULT now()' },
+  { table: 'cash_closures', column: 'updated_at_ms', typeSql: 'bigint NOT NULL DEFAULT 1' },
+  { table: 'settings', column: 'quick_beverages', typeSql: 'jsonb' },
+  { table: 'settings', column: 'default_soda_price', typeSql: 'bigint NOT NULL DEFAULT 0' },
+  { table: 'settings', column: 'default_dough_price', typeSql: 'bigint NOT NULL DEFAULT 0' },
+  { table: 'settings', column: 'default_water_price', typeSql: 'bigint NOT NULL DEFAULT 0' },
+  { table: 'settings', column: 'default_delster_price', typeSql: 'bigint NOT NULL DEFAULT 0' },
+  { table: 'settings', column: 'terminal_role', typeSql: 'text' },
+  { table: 'settings', column: 'central_server_address', typeSql: 'text' },
+  { table: 'settings', column: 'require_login_on_start', typeSql: 'boolean NOT NULL DEFAULT true' },
+  { table: 'settings', column: 'auto_backup_before_update', typeSql: 'boolean NOT NULL DEFAULT true' },
+  { table: 'settings', column: 'hide_cost_price_from_kitchen', typeSql: 'boolean NOT NULL DEFAULT false' },
+  { table: 'settings', column: 'central_license_info', typeSql: 'jsonb' },
+  { table: 'settings', column: 'quick_beverages_currency_synced', typeSql: 'boolean DEFAULT true' },
+  { table: 'settings', column: 'is_default_seed', typeSql: 'boolean DEFAULT false' },
+  { table: 'persons', column: 'monthly_salary', typeSql: 'bigint DEFAULT 0' },
+  { table: 'persons', column: 'employment_start_date', typeSql: 'timestamp' },
+  { table: 'persons', column: 'accrue_current_month_immediately', typeSql: 'boolean DEFAULT true' },
+  { table: 'bank_accounts', column: 'has_cheque_book', typeSql: 'boolean DEFAULT false' },
+  { table: 'bank_accounts', column: 'cheque_book_series', typeSql: 'text' },
+  { table: 'bank_accounts', column: 'cheque_book_pages', typeSql: 'integer DEFAULT 50' },
+  { table: 'categories', column: 'is_default_seed', typeSql: 'boolean DEFAULT false' },
+  { table: 'menu_items', column: 'is_quick_beverage', typeSql: 'boolean DEFAULT false' },
+  { table: 'menu_items', column: 'is_default_seed', typeSql: 'boolean DEFAULT false' },
+  { table: 'accounts', column: 'is_default_seed', typeSql: 'boolean DEFAULT false' },
+  { table: 'app_users', column: 'is_default_seed', typeSql: 'boolean DEFAULT false' },
+];
+
+function isPgMissingColumnOrTableError(err: any): boolean {
+  const code = err?.code || err?.cause?.code;
+  if (code === '42703' || code === '42P01') return true;
+  const msg = String(err?.cause?.message || err?.message || '');
+  return msg.includes('does not exist');
+}
+
+async function runDdlWithOptionalAdminFallback(statements: string[]): Promise<void> {
+  if (statements.length === 0) return;
+  const adminStatements: string[] = [];
+
+  for (const stmt of statements) {
+    try {
+      await db.execute(sql.raw(stmt));
+    } catch (err: any) {
+      const code = err?.code || err?.cause?.code;
+      if (code === '42501') {
+        adminStatements.push(stmt);
+      } else {
+        console.warn('DDL statement warning:', stmt.trim().split('\n')[0], err?.cause?.message || err?.message);
+      }
     }
-    await ensureDefaultFiscalYearAndAccountsInPg(db);
-  } catch (error) {
-    console.warn('ensurePostgresFiscalSchema warning:', error);
   }
+
+  if (
+    adminStatements.length > 0 &&
+    process.env.SQL_HOST &&
+    process.env.SQL_DB_NAME &&
+    process.env.SQL_ADMIN_USER &&
+    process.env.SQL_ADMIN_PASSWORD
+  ) {
+    const adminPool = new Pool({
+      host: process.env.SQL_HOST,
+      user: process.env.SQL_ADMIN_USER,
+      password: process.env.SQL_ADMIN_PASSWORD,
+      database: process.env.SQL_DB_NAME,
+      max: 2,
+      connectionTimeoutMillis: 10000,
+    });
+    try {
+      for (const stmt of adminStatements) {
+        try {
+          await adminPool.query(stmt);
+        } catch (err: any) {
+          console.warn('Admin DDL statement warning:', stmt.trim().split('\n')[0], err?.message);
+        }
+      }
+    } finally {
+      await adminPool.end().catch(() => {});
+    }
+  }
+}
+
+export async function ensurePostgresFiscalSchema(forceRefresh: boolean = false): Promise<void> {
+  if (_schemaVerifiedOnce && !forceRefresh) return;
+  if (_schemaEnsurePromise && !forceRefresh) {
+    return _schemaEnsurePromise;
+  }
+
+  const run = (async () => {
+    try {
+      // Inspect existing tables & columns first so restricted SQL_USER never fails unnecessarily on ALTER TABLE ownership
+      const colsRes = await db.execute(
+        sql.raw(
+          `SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public'`
+        )
+      );
+      const rows: Array<{ table_name?: string; column_name?: string }> = Array.isArray((colsRes as any)?.rows)
+        ? (colsRes as any).rows
+        : Array.isArray(colsRes)
+        ? (colsRes as any)
+        : [];
+
+      const existingColsByTable = new Map<string, Set<string>>();
+      for (const r of rows) {
+        if (!r?.table_name || !r?.column_name) continue;
+        let set = existingColsByTable.get(r.table_name);
+        if (!set) {
+          set = new Set<string>();
+          existingColsByTable.set(r.table_name, set);
+        }
+        set.add(r.column_name);
+      }
+
+      const ddlStatements: string[] = [];
+      for (const tbl of REQUIRED_TABLE_DDLS) {
+        if (!existingColsByTable.has(tbl.table)) {
+          ddlStatements.push(tbl.ddl);
+        }
+      }
+      for (const col of REQUIRED_COLUMNS) {
+        const tblCols = existingColsByTable.get(col.table);
+        if (tblCols && !tblCols.has(col.column)) {
+          ddlStatements.push(`ALTER TABLE "${col.table}" ADD COLUMN IF NOT EXISTS "${col.column}" ${col.typeSql};`);
+        }
+      }
+
+      if (ddlStatements.length > 0) {
+        await runDdlWithOptionalAdminFallback(ddlStatements);
+      }
+
+      await ensureDefaultFiscalYearAndAccountsInPg(db);
+      _schemaVerifiedOnce = true;
+    } catch (error) {
+      console.warn('ensurePostgresFiscalSchema warning:', error);
+    } finally {
+      _schemaEnsurePromise = null;
+    }
+  })();
+
+  _schemaEnsurePromise = run;
+  return run;
 }
 
 /**
@@ -237,8 +409,44 @@ export async function getDbMeta() {
   }
 }
 
+async function queryAllTablesForExport() {
+  return Promise.all([
+    getDbMeta(),
+    db.select().from(settings).orderBy(asc(settings.id)),
+    db.select().from(appUsers).orderBy(asc(appUsers.id)),
+    db.select().from(categories).orderBy(asc(categories.id)),
+    db.select().from(menuItems).orderBy(asc(menuItems.id)),
+    db.select().from(customers).orderBy(asc(customers.id)),
+    db.select().from(orders).orderBy(asc(orders.invoiceNumber)),
+    db.select().from(accounts).orderBy(asc(accounts.code)),
+    db.select().from(bankAccounts).orderBy(asc(bankAccounts.id)),
+    db.select().from(persons).orderBy(asc(persons.id)),
+    db.select().from(journalVouchers).orderBy(asc(journalVouchers.voucherNumber)),
+    db.select().from(cheques).orderBy(asc(cheques.id)),
+    db.select().from(rawMaterials).orderBy(asc(rawMaterials.id)),
+    db.select().from(inventoryTransactions).orderBy(asc(inventoryTransactions.id)),
+    db.select().from(productionRecipes).orderBy(asc(productionRecipes.id)),
+    db.select().from(kitchenProductions).orderBy(asc(kitchenProductions.id)),
+    db.select().from(cashClosures).orderBy(asc(cashClosures.id)),
+    db.select().from(fiscalYears).orderBy(asc(fiscalYears.startDate)),
+    db.select().from(syncTombstones),
+  ]);
+}
+
 export async function exportFullDatabaseFromPg() {
   try {
+    let queryResult;
+    try {
+      queryResult = await queryAllTablesForExport();
+    } catch (err) {
+      if (isPgMissingColumnOrTableError(err)) {
+        await ensurePostgresFiscalSchema(true);
+        queryResult = await queryAllTablesForExport();
+      } else {
+        throw err;
+      }
+    }
+
     const [
       meta,
       settingsRows,
@@ -259,27 +467,7 @@ export async function exportFullDatabaseFromPg() {
       closuresRows,
       fiscalYearRows,
       tombstoneRows,
-    ] = await Promise.all([
-      getDbMeta(),
-      db.select().from(settings).orderBy(asc(settings.id)),
-      db.select().from(appUsers).orderBy(asc(appUsers.id)),
-      db.select().from(categories).orderBy(asc(categories.id)),
-      db.select().from(menuItems).orderBy(asc(menuItems.id)),
-      db.select().from(customers).orderBy(asc(customers.id)),
-      db.select().from(orders).orderBy(asc(orders.invoiceNumber)),
-      db.select().from(accounts).orderBy(asc(accounts.code)),
-      db.select().from(bankAccounts).orderBy(asc(bankAccounts.id)),
-      db.select().from(persons).orderBy(asc(persons.id)),
-      db.select().from(journalVouchers).orderBy(asc(journalVouchers.voucherNumber)),
-      db.select().from(cheques).orderBy(asc(cheques.id)),
-      db.select().from(rawMaterials).orderBy(asc(rawMaterials.id)),
-      db.select().from(inventoryTransactions).orderBy(asc(inventoryTransactions.id)),
-      db.select().from(productionRecipes).orderBy(asc(productionRecipes.id)),
-      db.select().from(kitchenProductions).orderBy(asc(kitchenProductions.id)),
-      db.select().from(cashClosures).orderBy(asc(cashClosures.id)),
-      db.select().from(fiscalYears).orderBy(asc(fiscalYears.startDate)),
-      db.select().from(syncTombstones),
-    ]);
+    ] = queryResult;
 
     const deletedRecordsV3: Record<string, Record<string, number>> = {};
     for (const t of tombstoneRows) {
