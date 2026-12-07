@@ -275,62 +275,31 @@ function AppContent() {
 
   const [isInitialSyncPending, setIsInitialSyncPending] = useState<boolean>(true);
 
-  // Auto-purge stale Service Worker and webview caches when upgrading versions
+  // Update Service Worker cleanly & purge stale legacy caches without fighting registerSW.js
   useEffect(() => {
-    let reloading = false;
-    const handleControllerChange = () => {
-      if (reloading) return;
-      reloading = true;
-      window.location.reload();
-    };
     try {
       if ('serviceWorker' in navigator) {
-        navigator.serviceWorker.addEventListener('controllerchange', handleControllerChange);
         navigator.serviceWorker.getRegistrations().then((regs) => {
           regs.forEach((r) => r.update().catch(() => {}));
         }).catch(() => {});
       }
-      const CURRENT_VERSION = '2.2.0-fast-sync';
+      const CURRENT_VERSION = '2.3.0-update-recovery';
       const storedVersion = window.localStorage.getItem('arka_build_version');
       if (storedVersion !== CURRENT_VERSION) {
         window.localStorage.setItem('arka_build_version', CURRENT_VERSION);
-        const purgePromises: Promise<unknown>[] = [];
-        if ('serviceWorker' in navigator) {
-          purgePromises.push(
-            navigator.serviceWorker.getRegistrations().then((regs) =>
-              Promise.all(regs.map((r) => r.unregister()))
-            )
-          );
-        }
         if ('caches' in window) {
-          purgePromises.push(
-            caches.keys().then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
-          );
-        }
-        if (storedVersion && purgePromises.length > 0) {
-          const reloadKey = `arka_reloaded_${CURRENT_VERSION}`;
-          const alreadyReloaded = window.sessionStorage.getItem(reloadKey) === '1';
-          if (!alreadyReloaded) {
-            window.sessionStorage.setItem(reloadKey, '1');
-            Promise.allSettled(purgePromises).then(() => {
-              if (!reloading) {
-                reloading = true;
-                window.location.reload();
+          caches.keys().then((keys) => {
+            keys.forEach((k) => {
+              if (k.includes('html-navigation') || k.includes('precache')) {
+                caches.delete(k).catch(() => {});
               }
             });
-          }
+          }).catch(() => {});
         }
       }
     } catch {
       // ignore
     }
-    return () => {
-      try {
-        if ('serviceWorker' in navigator) {
-          navigator.serviceWorker.removeEventListener('controllerchange', handleControllerChange);
-        }
-      } catch {}
-    };
   }, []);
 
   // Initialize central network synchronization and database once session is active

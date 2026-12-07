@@ -3094,8 +3094,21 @@ const server = http.createServer((req, res) => {
     }
 
     let filePath = path.join(DIST_DIR, safePath);
+    const requestedExt = path.extname(safePath).toLowerCase();
+    const isStaticAssetPath =
+      safePath.startsWith('/assets/') ||
+      safePath.startsWith('\\assets\\') ||
+      (requestedExt && requestedExt !== '.html');
 
     if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+      if (isStaticAssetPath) {
+        res.writeHead(404, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-cache, no-store, must-revalidate, max-age=0',
+        });
+        res.end('Asset Not Found');
+        return;
+      }
       filePath = path.join(DIST_DIR, 'index.html');
     }
 
@@ -3118,7 +3131,7 @@ const server = http.createServer((req, res) => {
       } else {
         res.writeHead(200, {
           'Content-Type': contentType,
-          'Cache-Control': 'public, max-age=31536000',
+          'Cache-Control': 'public, max-age=31536000, immutable',
         });
       }
       res.end(content);
