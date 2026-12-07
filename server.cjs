@@ -3124,23 +3124,54 @@ const server = http.createServer((req, res) => {
         res.end('Internal Server Error');
         return;
       }
-      if (ext === '.html' || ext === '.webmanifest' || safePath.includes('sw.js') || safePath.includes('registerSW')) {
-        res.writeHead(200, {
-          'Content-Type': contentType,
-          'Cache-Control': 'no-cache, no-store, must-revalidate, max-age=0',
-          'CDN-Cache-Control': 'no-store',
-          'Cloudflare-CDN-Cache-Control': 'no-store',
-          'Surrogate-Control': 'no-store',
-          'Pragma': 'no-cache',
-          'Expires': '0',
-        });
+      const isNoStoreAsset =
+        ext === '.html' ||
+        ext === '.webmanifest' ||
+        safePath.includes('sw.js') ||
+        safePath.includes('registerSW');
+      const isCompressible =
+        ext === '.html' ||
+        ext === '.js' ||
+        ext === '.mjs' ||
+        ext === '.css' ||
+        ext === '.json' ||
+        ext === '.webmanifest' ||
+        ext === '.svg';
+
+      let bodyToSend = content;
+      const headers = {
+        'Content-Type': contentType,
+      };
+
+      if (isNoStoreAsset) {
+        headers['Cache-Control'] = 'no-cache, no-store, must-revalidate, max-age=0';
+        headers['CDN-Cache-Control'] = 'no-store';
+        headers['Cloudflare-CDN-Cache-Control'] = 'no-store';
+        headers['Surrogate-Control'] = 'no-store';
+        headers['Pragma'] = 'no-cache';
+        headers['Expires'] = '0';
       } else {
-        res.writeHead(200, {
-          'Content-Type': contentType,
-          'Cache-Control': 'public, max-age=31536000, immutable',
-        });
+        headers['Cache-Control'] = 'public, max-age=31536000, immutable';
       }
-      res.end(content);
+
+      const acceptEnc = String(req.headers['accept-encoding'] || '');
+      if (isCompressible && content.length > 1024 && /\bgzip\b/i.test(acceptEnc)) {
+        try {
+          bodyToSend = zlib.gzipSync(content, { level: 6 });
+          headers['Content-Encoding'] = 'gzip';
+          headers['Vary'] = 'Accept-Encoding';
+        } catch {
+          bodyToSend = content;
+        }
+      }
+
+      headers['Content-Length'] = String(bodyToSend.length);
+      res.writeHead(200, headers);
+      if (req.method === 'HEAD') {
+        res.end();
+      } else {
+        res.end(bodyToSend);
+      }
     });
   } catch (e) {
     res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
