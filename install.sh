@@ -2024,8 +2024,11 @@ backup_app() {
         elif [ -n "${DATABASE_URL:-}" ] && command -v pg_dump >/dev/null 2>&1; then
             (pg_dump "$DATABASE_URL" | gzip -9 > "$SQL_GZ_BACKUP_FILE") 2>/dev/null || rm -f "$SQL_GZ_BACKUP_FILE"
         fi
-        tar --exclude="node_modules" --exclude=".git" -czf "$ARCHIVE_FILE" -C "$INSTALL_DIR" .
+        tar --exclude="node_modules" --exclude=".git" --exclude="dist" -czf "$ARCHIVE_FILE" -C "$INSTALL_DIR" .
         echo "[v] Local backup created at: $ARCHIVE_FILE"
+        ls -1t "$BACKUP_DIR"/arka_backup_*.tar.gz 2>/dev/null | tail -n +4 | xargs -r rm -f
+        ls -1t "$BACKUP_DIR"/arka_backup_*.arkabak 2>/dev/null | tail -n +6 | xargs -r rm -f
+        ls -1t "$BACKUP_DIR"/arka_pg_backup_*.sql.gz 2>/dev/null | tail -n +6 | xargs -r rm -f
         if [ -s "$COMPACT_BAK_FILE" ]; then
             send_backup_to_bots "$COMPACT_BAK_FILE" "$TRIGGER_REASON"
         elif [ -s "$SQL_GZ_BACKUP_FILE" ]; then
