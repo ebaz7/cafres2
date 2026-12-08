@@ -8,6 +8,7 @@ import https from 'https';
 import { fileURLToPath } from 'url';
 import { asc, eq } from 'drizzle-orm';
 import {
+  normalizePinServer,
   requireAuth,
   signSessionToken,
   verifyNormalizedPin,
@@ -554,6 +555,17 @@ async function startServer() {
         db.select().from(appUsers).where(eq(appUsers.isActive, true)).orderBy(asc(appUsers.id)),
       ]);
       const s = settingsRows[0];
+      const hasCustomUsers =
+        userRows.length > 1 ||
+        userRows.some((u) => !u.isDefaultSeed && normalizePinServer(u.pin) !== '1234' && normalizePinServer(u.pin) !== '');
+      const hasCustomSettings = Boolean(
+        s &&
+          s.restaurantName &&
+          !s.isDefaultSeed &&
+          s.restaurantName.trim() !== 'رستوران و سلف سرویس آرکا'
+      );
+      const isSeedOnly = userRows.length === 0 || (!hasCustomUsers && !hasCustomSettings);
+
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0');
       res.setHeader('CDN-Cache-Control', 'no-store');
       res.setHeader('Pragma', 'no-cache');
@@ -561,13 +573,18 @@ async function startServer() {
         ok: true,
         restaurantName: sanitizePersianTextServer(s?.restaurantName) || 'سیستم رستورانی و حسابداری آرکا',
         requireLoginOnStart: userRows.length > 0 ? true : Boolean(s?.requireLoginOnStart),
-        users: userRows.map((u) => ({
-          id: u.id,
-          username: u.username,
-          fullName: sanitizePersianTextServer(u.fullName),
-          roleLabel: sanitizePersianTextServer(u.roleLabel),
-          isAdmin: Boolean(u.isAdmin),
-        })),
+        isSeedOnly,
+        users: userRows.map((u) => {
+          const cleanLen = normalizePinServer(u.pin).length;
+          return {
+            id: u.id,
+            username: u.username,
+            fullName: sanitizePersianTextServer(u.fullName),
+            roleLabel: sanitizePersianTextServer(u.roleLabel),
+            isAdmin: Boolean(u.isAdmin),
+            pinLength: cleanLen > 0 ? cleanLen : 4,
+          };
+        }),
       });
     } catch (error) {
       console.error('Error in GET /api/auth/bootstrap:', error);
@@ -628,17 +645,18 @@ async function startServer() {
         .orderBy(asc(appUsers.id));
 
       if (activeRows.length === 0) {
-        res.status(404).json({ ok: false, error: 'هیچ کاربر فعالی در سیستم تعریف نشده است.' });
+        res.status(404).json({ ok: false, noServerUsers: true, error: 'هیچ کاربر فعالی در سیستم تعریف نشده است.' });
         return;
       }
 
-      let targetUser =
-        userId !== undefined && userId !== null
-          ? activeRows.find((u) => u.id === Number(userId))
-          : undefined;
-      if (!targetUser && username) {
+      // Match by username FIRST so local Dexie ID differences never match the wrong staff account
+      let targetUser = undefined;
+      if (username) {
         const cleanUname = String(username).trim().toLowerCase();
         targetUser = activeRows.find((u) => (u.username || '').trim().toLowerCase() === cleanUname);
+      }
+      if (!targetUser && userId !== undefined && userId !== null) {
+        targetUser = activeRows.find((u) => u.id === Number(userId));
       }
       if (!targetUser) {
         res.status(401).json({ ok: false, error: 'کاربر انتخاب شده معتبر نیست.' });

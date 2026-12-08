@@ -4,12 +4,14 @@ export interface BootstrapUser {
   fullName: string;
   roleLabel: string;
   isAdmin: boolean;
+  pinLength?: number;
 }
 
 export interface AuthBootstrapInfo {
   ok: boolean;
   restaurantName: string;
   requireLoginOnStart: boolean;
+  isSeedOnly?: boolean;
   users: BootstrapUser[];
 }
 
@@ -122,6 +124,7 @@ export async function fetchAuthBootstrap(customBaseUrl?: string): Promise<AuthBo
         ok: true,
         restaurantName: String(data.restaurantName || 'سیستم رستورانی و حسابداری آرکا'),
         requireLoginOnStart: Boolean(data.requireLoginOnStart),
+        isSeedOnly: Boolean(data.isSeedOnly),
         users: Array.isArray(data.users) ? data.users : [],
       };
     }
@@ -187,6 +190,7 @@ export async function loginWithStaffPin(
   token?: string;
   user?: AuthenticatedStaffUser;
   httpStatus?: number;
+  noServerUsers?: boolean;
   error?: string;
 }> {
   try {
@@ -210,6 +214,7 @@ export async function loginWithStaffPin(
       return {
         ok: false,
         httpStatus: res.status,
+        noServerUsers: Boolean(data?.noServerUsers),
         error: data?.error || 'رمز عبور / کد پین وارد شده صحیح نیست.',
       };
     }

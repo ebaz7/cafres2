@@ -1733,12 +1733,12 @@ function ensureFiscal1405AndSystemAccountsCjs(dbObj) {
       modified = true;
     }
 
-    // Ensure every record has a valid _updatedAtMs
+    // Ensure every record has a valid _updatedAtMs (keep default seeds at 1 so real records always win)
     for (const table of ALL_SYNC_TABLES) {
       if (Array.isArray(currentDb[table])) {
         for (const rec of currentDb[table]) {
           if (rec && typeof rec === 'object' && !rec._updatedAtMs) {
-            rec._updatedAtMs = nowTs;
+            rec._updatedAtMs = rec._isDefaultSeed ? 1 : nowTs;
             modified = true;
           }
         }
@@ -2024,7 +2024,16 @@ function mergeDatabaseObjects(existing, incoming, preferIncoming) {
           continue;
         }
         if (prev) {
-          const prevIsDefaultSeed = Boolean(prev._isDefaultSeed);
+          const prevIsUntouchedAdminSeed =
+            tableName === 'appUsers' &&
+            String(prev.username || '').trim().toLowerCase() === 'admin' &&
+            String(prev.pin || '').trim() === '1234' &&
+            (!Array.isArray(existing.orders) || existing.orders.length === 0) &&
+            (!Array.isArray(existing.settings) ||
+              !existing.settings[0] ||
+              Boolean(existing.settings[0]._isDefaultSeed) ||
+              existing.settings[0].restaurantName === 'رستوران و سلف سرویس آرکا');
+          const prevIsDefaultSeed = Boolean(prev._isDefaultSeed) || getItemTimestampMs(prev) <= 1000 || prevIsUntouchedAdminSeed;
           const incIsDefaultSeed = Boolean(item._isDefaultSeed) || getItemTimestampMs(item) <= 1000;
           if (incIsDefaultSeed && !prevIsDefaultSeed && !preferIncoming) {
             continue;
@@ -2752,23 +2761,60 @@ const server = http.createServer((req, res) => {
     }
 
     // Auth Bootstrap & PIN Authentication Endpoints
+    const sanitizePersianTextCjs = (val) => {
+      if (val === undefined || val === null) return '';
+      return String(val)
+        .replace(/امیر\s*حسی\uFFFD+/g, 'امیر حسین')
+        .replace(/مدیر\s*\uFFFD+ل/g, 'مدیر کل')
+        .replace(/\uFFFD+/g, '')
+        .trim();
+    };
+    const normPinCjs = (v) =>
+      String(v == null ? '' : v)
+        .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+        .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+        .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+        .replace(/[０-９]/g, (d) => String(d.charCodeAt(0) - 0xff10))
+        .trim();
+
     if (req.method === 'GET' && parsedUrl.pathname === '/api/auth/bootstrap') {
       const dataObj = readDbObjectSafeCjs() || {};
       const firstSetting = Array.isArray(dataObj.settings) ? dataObj.settings[0] : {};
-      const activeUsers = (Array.isArray(dataObj.appUsers) ? dataObj.appUsers : [])
-        .filter((u) => u && u.isActive !== false)
-        .map((u) => ({
+      const rawActiveUsers = (Array.isArray(dataObj.appUsers) ? dataObj.appUsers : []).filter(
+        (u) => u && u.isActive !== false
+      );
+      const hasCustomUsers =
+        rawActiveUsers.length > 1 ||
+        rawActiveUsers.some((u) => !u._isDefaultSeed && normPinCjs(u.pin) !== '1234' && normPinCjs(u.pin) !== '');
+      const hasCustomSettings = Boolean(
+        firstSetting &&
+          firstSetting.restaurantName &&
+          !firstSetting._isDefaultSeed &&
+          String(firstSetting.restaurantName).trim() !== 'رستوران و سلف سرویس آرکا'
+      );
+      const hasBusinessRecords =
+        (Array.isArray(dataObj.orders) && dataObj.orders.length > 0) ||
+        (Array.isArray(dataObj.bankAccounts) && dataObj.bankAccounts.length > 0) ||
+        (Array.isArray(dataObj.menuItems) && dataObj.menuItems.some((m) => m && !m._isDefaultSeed));
+      const isSeedOnly = rawActiveUsers.length === 0 || (!hasCustomUsers && !hasCustomSettings && !hasBusinessRecords);
+
+      const activeUsers = rawActiveUsers.map((u) => {
+        const cleanPinLen = normPinCjs(u.pin).length;
+        return {
           id: u.id || 1,
           username: u.username || '',
-          fullName: u.fullName || '',
-          roleLabel: u.roleLabel || '',
+          fullName: sanitizePersianTextCjs(u.fullName),
+          roleLabel: sanitizePersianTextCjs(u.roleLabel),
           isAdmin: Boolean(u.isAdmin),
-        }));
+          pinLength: cleanPinLen > 0 ? cleanPinLen : 4,
+        };
+      });
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache, no-store' });
       res.end(JSON.stringify({
         ok: true,
-        restaurantName: (firstSetting && firstSetting.restaurantName) || 'رستوران و سلف سرویس آرکا',
+        restaurantName: sanitizePersianTextCjs(firstSetting && firstSetting.restaurantName) || 'رستوران و سلف سرویس آرکا',
         requireLoginOnStart: Boolean(firstSetting && firstSetting.requireLoginOnStart),
+        isSeedOnly,
         users: activeUsers,
       }));
       return;
@@ -2804,43 +2850,61 @@ const server = http.createServer((req, res) => {
       req.on('end', () => {
         try {
           const payload = JSON.parse(body || '{}');
-          const normPin = (v) =>
-            String(v == null ? '' : v)
-              .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
-              .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
-              .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
-              .replace(/[０-９]/g, (d) => String(d.charCodeAt(0) - 0xff10))
-              .trim();
-          const enteredPin = normPin(payload.pin);
+          const enteredPin = normPinCjs(payload.pin);
           const uname = String(payload.username || '').trim().toLowerCase();
           const hasUserId = payload.userId !== undefined && payload.userId !== null;
           const uid = hasUserId ? Number(payload.userId) : null;
           const dataObj = readDbObjectSafeCjs() || {};
           const activeUsers = (Array.isArray(dataObj.appUsers) ? dataObj.appUsers : []).filter((u) => u && u.isActive !== false);
-          let targetUser = hasUserId ? activeUsers.find((u) => Number(u.id) === uid) : undefined;
-          if (!targetUser && uname) {
-            targetUser = activeUsers.find((u) => String(u.username || '').trim().toLowerCase() === uname);
+
+          if (activeUsers.length === 0) {
+            res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, noServerUsers: true, error: 'هنوز اطلاعات کاربری روی سرور مرکزی ثبت نشده است.' }));
+            return;
           }
-          if (!targetUser && !hasUserId && !uname) {
-            targetUser = activeUsers.find((u) => normPin(u.pin) === enteredPin);
+
+          // Match by username FIRST so local Dexie auto-increment ID differences never pick the wrong staff member
+          let candidates = [];
+          if (uname) {
+            candidates = activeUsers.filter((u) => String(u.username || '').trim().toLowerCase() === uname);
           }
-          let isPinValid = false;
-          if (targetUser && enteredPin) {
-            const expectedPin = normPin(targetUser.pin);
-            if (expectedPin) {
-              isPinValid = expectedPin === enteredPin;
-            } else if (targetUser.isAdmin && String(targetUser.username || '').trim().toLowerCase() === 'admin') {
-              isPinValid = enteredPin === '1234';
+          if (candidates.length === 0 && hasUserId) {
+            candidates = activeUsers.filter((u) => Number(u.id) === uid);
+          }
+          if (candidates.length === 0 && !hasUserId && !uname) {
+            candidates = activeUsers;
+          }
+
+          let matchedUser = null;
+          if (enteredPin) {
+            for (const candidate of candidates) {
+              const expectedPin = normPinCjs(candidate.pin);
+              if (expectedPin) {
+                if (expectedPin === enteredPin) {
+                  matchedUser = candidate;
+                  break;
+                }
+              } else if (candidate.isAdmin && String(candidate.username || '').trim().toLowerCase() === 'admin' && enteredPin === '1234') {
+                matchedUser = candidate;
+                break;
+              }
             }
           }
-          if (!targetUser || !isPinValid) {
+
+          if (!matchedUser) {
             res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
             res.end(JSON.stringify({ ok: false, error: 'رمز عبور / کد پین وارد شده صحیح نیست.' }));
             return;
           }
-          const token = signCjsToken(targetUser);
+
+          const sanitizedUser = {
+            ...matchedUser,
+            fullName: sanitizePersianTextCjs(matchedUser.fullName),
+            roleLabel: sanitizePersianTextCjs(matchedUser.roleLabel),
+          };
+          const token = signCjsToken(sanitizedUser);
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache, no-store' });
-          res.end(JSON.stringify({ ok: true, token, user: targetUser }));
+          res.end(JSON.stringify({ ok: true, token, user: sanitizedUser }));
         } catch (err) {
           res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ ok: false, error: err.message }));

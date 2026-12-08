@@ -149,6 +149,7 @@ function AppContent() {
   const [isSubmittingPin, setIsSubmittingPin] = useState<boolean>(false);
   const pinRef = useRef<string>('');
   const isSubmittingPinRef = useRef<boolean>(false);
+  const pendingRecoveryPushRef = useRef<boolean>(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -158,9 +159,20 @@ function AppContent() {
         if (cancelled) return;
         if (info) {
           setBootstrapInfo(info);
+          let hasUsersToAuthenticate = info.users.length > 0;
+          let localRequireLogin = false;
+          if (!hasUsersToAuthenticate) {
+            const [localSetting, localUsers] = await Promise.all([
+              db.settings.toCollection().first(),
+              db.appUsers.toArray(),
+            ]);
+            if (cancelled) return;
+            hasUsersToAuthenticate = localUsers.some((u) => u.isActive !== false);
+            localRequireLogin = Boolean(localSetting?.requireLoginOnStart);
+          }
           const mustRequireLogin =
-            info.users.length > 0 &&
-            (info.requireLoginOnStart || isSessionLockedByUser() || !isDesktopAppRuntime());
+            hasUsersToAuthenticate &&
+            (info.requireLoginOnStart || localRequireLogin || isSessionLockedByUser() || !isDesktopAppRuntime());
           if (mustRequireLogin) {
             setIsLocked(true);
             setHasCheckedStartLock(true);
@@ -345,8 +357,13 @@ function AppContent() {
         await pullFromCentralServer(true);
         await initializeDefaultDatabase();
         const repairRes = await repairExcessZeroInflationInDatabase();
-        if (repairRes.modified) {
-          await pushToCentralServer(true);
+        if (repairRes.modified || pendingRecoveryPushRef.current) {
+          pendingRecoveryPushRef.current = false;
+          await pushToCentralServer(false);
+          const refreshedInfo = await fetchAuthBootstrap().catch(() => null);
+          if (refreshedInfo && isMounted) {
+            setBootstrapInfo(refreshedInfo);
+          }
         }
       } catch (e) {
         console.warn('Startup sync error:', e);
@@ -393,7 +410,39 @@ function AppContent() {
     [appUsers]
   );
 
+  const isLocalDbOnlySeed = useMemo(
+    () =>
+      activeUsers.length > 0 &&
+      activeUsers.every((u) => Boolean((u as any)._isDefaultSeed)) &&
+      (!settings || Boolean((settings as any)._isDefaultSeed)),
+    [activeUsers, settings]
+  );
+
   const loginUsersList: AppUser[] = useMemo(() => {
+    const canUseServerUsers =
+      Boolean(bootstrapInfo?.users && bootstrapInfo.users.length > 0) &&
+      (!bootstrapInfo?.isSeedOnly || activeUsers.length === 0 || isLocalDbOnlySeed);
+
+    if (canUseServerUsers && bootstrapInfo?.users) {
+      return bootstrapInfo.users.map((u) => {
+        const cleanUname = (u.username || '').trim().toLowerCase();
+        const localMatch =
+          activeUsers.find((lu) => (lu.username || '').trim().toLowerCase() === cleanUname) ||
+          activeUsers.find((lu) => lu.id === u.id);
+        return {
+          id: u.id,
+          username: u.username,
+          fullName: u.fullName,
+          pin: localMatch?.pin || '',
+          roleLabel: u.roleLabel,
+          isAdmin: u.isAdmin,
+          permissions: localMatch?.permissions || (u.isAdmin ? [...ALL_PERMISSIONS] : ['pos']),
+          isActive: true,
+          createdAt: localMatch?.createdAt || new Date(),
+          _expectedPinLen: u.pinLength,
+        } as AppUser;
+      });
+    }
     if (activeUsers.length > 0) return activeUsers;
     if (bootstrapInfo?.users && bootstrapInfo.users.length > 0) {
       return bootstrapInfo.users.map((u) => ({
@@ -406,10 +455,11 @@ function AppContent() {
         permissions: u.isAdmin ? [...ALL_PERMISSIONS] : ['pos'],
         isActive: true,
         createdAt: new Date(),
-      }));
+        _expectedPinLen: u.pinLength,
+      } as AppUser));
     }
     return [];
-  }, [activeUsers, bootstrapInfo]);
+  }, [activeUsers, bootstrapInfo, isLocalDbOnlySeed]);
 
   const currentUser: AppUser | undefined = useMemo(() => {
     if (activeUsers.length === 0) return undefined;
@@ -600,21 +650,33 @@ function AppContent() {
         return;
       }
 
-      if (serverRes.httpStatus) {
-        if (!isAutoSubmit || cleanEntered.length >= 4) {
-          setLoginError(serverRes.error || 'رمز عبور / کد پین وارد شده صحیح نیست. لطفاً دوباره وارد کنید.');
-          setPinValueSync('');
+      const targetUname = (targetUser.username || '').trim().toLowerCase();
+      const localCandidate =
+        (targetUname
+          ? activeUsers.find((u) => (u.username || '').trim().toLowerCase() === targetUname)
+          : undefined) ||
+        activeUsers.find((u) => u.id === targetUser.id) ||
+        targetUser;
+      const localHasNonSeedUsers = activeUsers.some((u) => !(u as any)._isDefaultSeed);
+      const serverLacksRealUsers =
+        Boolean(serverRes.noServerUsers) ||
+        !bootstrapInfo ||
+        bootstrapInfo.users.length === 0 ||
+        Boolean(bootstrapInfo.isSeedOnly);
+
+      // Allow offline fallback OR safe recovery when central server is still empty/factory-seed while this browser holds real non-seed data
+      if ((!serverRes.httpStatus && activeUsers.length > 0) || (localHasNonSeedUsers && serverLacksRealUsers)) {
+        if (verifyUserPinMatch(localCandidate, cleanEntered)) {
+          pendingRecoveryPushRef.current = localHasNonSeedUsers && serverLacksRealUsers;
+          setSessionLockedByUser(false);
+          setHasApiSession(true);
+          completeUserLogin(localCandidate);
+          return;
         }
-        return;
       }
 
-      // Offline standalone fallback if central server is unreachable
-      if (activeUsers.length > 0 && verifyUserPinMatch(targetUser, cleanEntered)) {
-        setSessionLockedByUser(false);
-        setHasApiSession(true);
-        completeUserLogin(targetUser);
-      } else {
-        setLoginError('رمز عبور / کد پین وارد شده صحیح نیست. لطفاً دوباره وارد کنید.');
+      if (!isAutoSubmit || cleanEntered.length >= 4) {
+        setLoginError(serverRes.error || 'رمز عبور / کد پین وارد شده صحیح نیست. لطفاً دوباره وارد کنید.');
         setPinValueSync('');
       }
     } finally {
@@ -718,7 +780,14 @@ function AppContent() {
       typeof window !== 'undefined' &&
       typeof window.matchMedia === 'function' &&
       window.matchMedia('(pointer: fine)').matches;
-    const expectedPinLen = Math.max(4, normalizePinCode(activeTarget?.pin).length || 4);
+    const expectedPinLen = Math.max(
+      4,
+      normalizePinCode(activeTarget?.pin).length || Number((activeTarget as any)?._expectedPinLen) || 4
+    );
+    const loginHeaderRestaurantName =
+      bootstrapInfo && (!bootstrapInfo.isSeedOnly || !settings || Boolean((settings as any)._isDefaultSeed))
+        ? bootstrapInfo.restaurantName
+        : settings?.restaurantName || bootstrapInfo?.restaurantName || 'سیستم رستورانی و حسابداری آرکا';
 
     const handleKeypadDigitPress = (digit: string) => {
       if (isSubmittingPinRef.current) return;
@@ -740,7 +809,7 @@ function AppContent() {
               <ShieldCheck size={28} />
             </div>
             <h1 className="text-base sm:text-lg font-extrabold text-slate-900">
-              {settings?.restaurantName || bootstrapInfo?.restaurantName || 'سیستم رستورانی و حسابداری آرکا'}
+              {loginHeaderRestaurantName}
             </h1>
             <p className="text-xs text-slate-500">
               حساب کاربری خود را انتخاب کرده و رمز عبور (پین) را وارد نمایید
@@ -778,7 +847,7 @@ function AppContent() {
                         {formatUserDisplayName(u.fullName)}
                       </div>
                       <div className="text-[10px] text-slate-500 font-bold truncate">
-                        {u.roleLabel}
+                        {formatUserDisplayName(u.roleLabel)}
                       </div>
                     </div>
                     <span

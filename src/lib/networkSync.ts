@@ -13,7 +13,7 @@
 import { db, repairExcessZeroInflationInDatabase } from './db';
 import { repairExcessZeroInflationOnDataObject } from './accountingEngine';
 import { expandBackupDataObject, exportDB, sanitizeDatabaseStringsDeep } from './utils';
-import { getAuthToken, tryRefreshTerminalSessionIfAllowed } from './authSession';
+import { getAuthToken, isSessionLockedByUser, tryRefreshTerminalSessionIfAllowed } from './authSession';
 
 async function buildAuthHeaders(extra: Record<string, string> = {}): Promise<Record<string, string>> {
   const headers: Record<string, string> = { ...extra };
@@ -942,6 +942,17 @@ export async function mergeServerDataIntoDexie(
 
   let hasUnsyncedLocalRecords = false;
 
+  const serverUsersList = Array.isArray(serverData.appUsers) ? serverData.appUsers : [];
+  const serverSettingObj = Array.isArray(serverData.settings) ? serverData.settings[0] : null;
+  const serverOrdersList = Array.isArray(serverData.orders) ? serverData.orders : [];
+  const serverMenuList = Array.isArray(serverData.menuItems) ? serverData.menuItems : [];
+  const serverIsSeedOnly =
+    (serverUsersList.length === 0 ||
+      (serverUsersList.length === 1 && Boolean(serverUsersList[0]?._isDefaultSeed))) &&
+    serverOrdersList.length === 0 &&
+    serverMenuList.every((m: any) => Boolean(m?._isDefaultSeed)) &&
+    (!serverSettingObj || Boolean(serverSettingObj._isDefaultSeed));
+
   // Expand any compacted backup fields and strip excess zero inflation (10^k) from incoming server data
   try {
     expandBackupDataObject(serverData);
@@ -1030,7 +1041,10 @@ export async function mergeServerDataIntoDexie(
           (lItem.id !== undefined && dirtySet.has(String(lItem.id))) ||
           (hasPendingPush && dirtyTables.has(tableName));
 
-        if (!isLocallyDirty && (previouslySyncedSet.has(k) || !isStartup)) {
+        if (serverIsSeedOnly && !Boolean(lItem._isDefaultSeed)) {
+          // Server is empty or factory-seed-only while this browser holds real non-seed records -> preserve and push up!
+          hasUnsyncedLocalRecords = true;
+        } else if (!isLocallyDirty && (previouslySyncedSet.has(k) || !isStartup)) {
           // Record was previously synced with the server (or removed on another client) -> delete locally (except system accounts and fiscalYears)
           if (tableName !== 'accounts' && tableName !== 'fiscalYears' && lItem.id !== undefined) {
             try {
@@ -1485,7 +1499,7 @@ export async function pushToCentralServer(isInitialSeed: boolean = false): Promi
       if (!token) {
         token = await tryRefreshTerminalSessionIfAllowed(baseUrl);
       }
-      if (!token) {
+      if (!token && isSessionLockedByUser()) {
         hasPendingPush = true;
         savePersistedDirtyState();
         return false;
@@ -1495,11 +1509,13 @@ export async function pushToCentralServer(isInitialSeed: boolean = false): Promi
       const shouldUseCompact = !useForceOverwrite && clientRevBeforePush > 0 && jsonString.length > 1_500_000;
       const payloadData = shouldUseCompact ? buildCompactDeltaPayload(fullData, false) : fullData;
 
-      const syncHeaders = {
+      const syncHeaders: Record<string, string> = {
         'Content-Type': 'application/json',
         Accept: 'application/json',
-        Authorization: `Bearer ${token}`,
       };
+      if (token) {
+        syncHeaders.Authorization = `Bearer ${token}`;
+      }
 
       let res = await fetch(`${baseUrl}/api/db/sync`, {
         method: 'POST',
