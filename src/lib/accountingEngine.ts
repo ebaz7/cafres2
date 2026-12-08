@@ -1757,7 +1757,7 @@ const ARABIC_DIGITS = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩
 export function normalizeDigitsToEnglish(raw: string | number): string {
   let str = String(raw ?? '');
   for (let i = 0; i < 10; i++) {
-    str = str.replaceAll(PERSIAN_DIGITS[i], String(i)).replaceAll(ARABIC_DIGITS[i], String(i));
+    str = str.split(PERSIAN_DIGITS[i]).join(String(i)).split(ARABIC_DIGITS[i]).join(String(i));
   }
   return str;
 }

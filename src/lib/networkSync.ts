@@ -12,7 +12,7 @@
 
 import { db, repairExcessZeroInflationInDatabase } from './db';
 import { repairExcessZeroInflationOnDataObject } from './accountingEngine';
-import { expandBackupDataObject, exportDB } from './utils';
+import { expandBackupDataObject, exportDB, sanitizeDatabaseStringsDeep } from './utils';
 import { getAuthToken, tryRefreshTerminalSessionIfAllowed } from './authSession';
 
 async function buildAuthHeaders(extra: Record<string, string> = {}): Promise<Record<string, string>> {
@@ -1312,7 +1312,8 @@ export async function pullFromCentralServer(isStartup: boolean = false): Promise
     if ((payload.ok || payload.data) && payload.data) {
       isApplyingRemoteChange = true;
       try {
-        const mergeResult = await mergeServerDataIntoDexie(payload.data, isStartup);
+        const cleanedRemote = sanitizeDatabaseStringsDeep(payload.data);
+        const mergeResult = await mergeServerDataIntoDexie(cleanedRemote, isStartup);
         currentSyncState.localRevision = Number(payload.rev) || 1;
         currentSyncState.serverRevision = currentSyncState.localRevision;
         currentSyncState.lastSyncTime = new Date();
@@ -1440,7 +1441,7 @@ export async function pushToCentralServer(isInitialSeed: boolean = false): Promi
       hasPendingPush = false;
       const baseUrl = resolveEffectiveServerUrl();
       const jsonString = await exportDB(false);
-      const fullData = JSON.parse(jsonString);
+      const fullData = sanitizeDatabaseStringsDeep(JSON.parse(jsonString));
       repairExcessZeroInflationOnDataObject(fullData, undefined, getNetworkNow() + 2000);
       fullData.deletedRecordsV3 = localDeletedRecords;
 

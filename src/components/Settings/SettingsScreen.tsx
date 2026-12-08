@@ -23,6 +23,7 @@ import {
   getCurrencyLabel,
   optimizeDatabaseStorage,
   normalizePinCode,
+  sanitizePersianText,
 } from '../../lib/utils';
 import {
   notifyRawResetToCentralServer,
@@ -802,10 +803,10 @@ pause
       s?.id || 1,
       unit,
       s?.selfServicePricePerPerson ?? 0,
-      s?.restaurantName || '',
+      s?.restaurantName ? sanitizePersianText(s.restaurantName) : '',
       s?.phone || '',
       s?.address || '',
-      s?.selfServiceTitle || '',
+      s?.selfServiceTitle ? sanitizePersianText(s.selfServiceTitle) : '',
       s?.defaultInvoiceMode || 'self_service',
       Boolean(s?.lockSelfServiceMode ?? true),
       Boolean(s?.taxEnabled),
@@ -815,7 +816,7 @@ pause
       s?.printerPaperWidth || '80mm',
       s?.autoPrintReceipt !== false,
       Boolean(s?.hideCostPriceFromKitchen),
-      Boolean(s?.requireLoginOnStart),
+      s?.requireLoginOnStart !== false,
       Boolean(s?.autoBackupEnabled),
       s?.autoBackupBeforeUpdate ?? true,
       s?.autoBackupIntervalHours || 1,
@@ -842,6 +843,9 @@ pause
         lastLoadedSettingsSigRef.current = sig;
         const nextForm = {
           ...settings,
+          restaurantName: sanitizePersianText(settings.restaurantName || ''),
+          selfServiceTitle: sanitizePersianText(settings.selfServiceTitle || ''),
+          requireLoginOnStart: settings.requireLoginOnStart !== false,
           currencyUnit: currentUnit,
           quickBeverages: normalizedBevs,
           _quickBeveragesCurrencySynced: true,
@@ -1202,7 +1206,7 @@ pause
         lastAutoBackupAt: '',
         lastAutoBackupStatus: '',
         isRawInitialized: true,
-        requireLoginOnStart: false,
+        requireLoginOnStart: true,
         autoBackupBeforeUpdate: true,
         hideCostPriceFromKitchen: false,
       };
@@ -2981,7 +2985,7 @@ pause
                 <label className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-teal-50 border border-teal-200 cursor-pointer shrink-0">
                   <input
                     type="checkbox"
-                    checked={formData.requireLoginOnStart || false}
+                    checked={formData.requireLoginOnStart ?? true}
                     onChange={(e) => {
                       const checked = e.target.checked;
                       applySettingChanges({ requireLoginOnStart: checked }, true);
@@ -3209,10 +3213,10 @@ pause
                       <div className="space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-sm font-extrabold text-slate-900">
-                            {u.fullName}
+                            {sanitizePersianText(u.fullName)}
                           </span>
                           <span className="px-2 py-0.5 rounded-md bg-blue-100 text-blue-800 text-[11px] font-bold">
-                            {u.roleLabel}
+                            {sanitizePersianText(u.roleLabel)}
                           </span>
                           <span
                             className="px-2 py-0.5 rounded-md bg-slate-200 text-slate-700 text-[11px] font-mono"

@@ -2776,8 +2776,15 @@ const server = http.createServer((req, res) => {
 
     if (req.method === 'POST' && parsedUrl.pathname === '/api/auth/terminal-session') {
       const dataObj = readDbObjectSafeCjs() || {};
-      const users = Array.isArray(dataObj.appUsers) ? dataObj.appUsers : [];
-      const adminUser = users.find((u) => u && u.isAdmin) || users[0] || {
+      const firstSetting = Array.isArray(dataObj.settings) ? dataObj.settings[0] : {};
+      const activeUsers = (Array.isArray(dataObj.appUsers) ? dataObj.appUsers : []).filter((u) => u && u.isActive !== false);
+      const requirePin = Boolean(firstSetting && firstSetting.requireLoginOnStart) && activeUsers.length > 0;
+      if (requirePin) {
+        res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache, no-store' });
+        res.end(JSON.stringify({ ok: false, requirePin: true, error: 'احراز هویت با پین پرسنل فعال است.' }));
+        return;
+      }
+      const adminUser = activeUsers.find((u) => u && u.isAdmin) || activeUsers[0] || {
         id: 1,
         username: 'admin',
         fullName: 'مدیر کل سیستم',
@@ -2786,7 +2793,7 @@ const server = http.createServer((req, res) => {
         permissions: [],
       };
       const token = signCjsToken(adminUser);
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache, no-store' });
       res.end(JSON.stringify({ ok: true, token, user: adminUser }));
       return;
     }
@@ -2797,24 +2804,43 @@ const server = http.createServer((req, res) => {
       req.on('end', () => {
         try {
           const payload = JSON.parse(body || '{}');
-          const enteredPin = String(payload.pin || '').trim();
+          const normPin = (v) =>
+            String(v == null ? '' : v)
+              .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+              .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+              .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+              .replace(/[０-９]/g, (d) => String(d.charCodeAt(0) - 0xff10))
+              .trim();
+          const enteredPin = normPin(payload.pin);
           const uname = String(payload.username || '').trim().toLowerCase();
+          const hasUserId = payload.userId !== undefined && payload.userId !== null;
+          const uid = hasUserId ? Number(payload.userId) : null;
           const dataObj = readDbObjectSafeCjs() || {};
-          const users = Array.isArray(dataObj.appUsers) ? dataObj.appUsers : [];
-          const matched = users.find((u) => {
-            if (!u) return false;
-            const uName = String(u.username || '').trim().toLowerCase();
-            const uPin = String(u.pin || '').trim();
-            return (!uname || uName === uname) && enteredPin && uPin === enteredPin;
-          });
-          if (!matched) {
-            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          const activeUsers = (Array.isArray(dataObj.appUsers) ? dataObj.appUsers : []).filter((u) => u && u.isActive !== false);
+          let targetUser = hasUserId ? activeUsers.find((u) => Number(u.id) === uid) : undefined;
+          if (!targetUser && uname) {
+            targetUser = activeUsers.find((u) => String(u.username || '').trim().toLowerCase() === uname);
+          }
+          if (!targetUser && !hasUserId && !uname) {
+            targetUser = activeUsers.find((u) => normPin(u.pin) === enteredPin);
+          }
+          let isPinValid = false;
+          if (targetUser && enteredPin) {
+            const expectedPin = normPin(targetUser.pin);
+            if (expectedPin) {
+              isPinValid = expectedPin === enteredPin;
+            } else if (targetUser.isAdmin && String(targetUser.username || '').trim().toLowerCase() === 'admin') {
+              isPinValid = enteredPin === '1234';
+            }
+          }
+          if (!targetUser || !isPinValid) {
+            res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
             res.end(JSON.stringify({ ok: false, error: 'رمز عبور / کد پین وارد شده صحیح نیست.' }));
             return;
           }
-          const token = signCjsToken(matched);
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: true, token, user: matched }));
+          const token = signCjsToken(targetUser);
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache, no-store' });
+          res.end(JSON.stringify({ ok: true, token, user: targetUser }));
         } catch (err) {
           res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ ok: false, error: err.message }));

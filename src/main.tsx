@@ -33,10 +33,32 @@ try {
   // ignore storage errors
 }
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <ErrorBoundary>
-      <App />
-    </ErrorBoundary>
-  </StrictMode>,
-);
+try {
+  (window as any).__ARKA_APP_MOUNTED__ = true;
+  sessionStorage.removeItem('arka_auto_recover_once');
+} catch {
+  // ignore storage errors
+}
+
+const rootEl = document.getElementById('root');
+if (rootEl) {
+  try {
+    createRoot(rootEl).render(
+      <StrictMode>
+        <ErrorBoundary>
+          <App />
+        </ErrorBoundary>
+      </StrictMode>
+    );
+  } catch (err: any) {
+    const titleEl = document.getElementById('arka-boot-title');
+    const descEl = document.getElementById('arka-boot-desc');
+    const btnEl = document.getElementById('arka-boot-retry');
+    if (titleEl) titleEl.textContent = 'خطا در اجرای رابط کاربری';
+    if (descEl) descEl.textContent = err?.message || 'لطفاً صفحه را بازنشانی کنید.';
+    if (btnEl) {
+      btnEl.style.display = 'inline-block';
+      btnEl.onclick = () => window.location.replace(window.location.pathname + '?_v=' + Date.now());
+    }
+  }
+}

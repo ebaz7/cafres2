@@ -1,6 +1,6 @@
-import { useState, useMemo, useEffect } from 'react';
+import { useState, useMemo, useEffect, type Key } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db, Order, repairExcessZeroInflationInDatabase } from '../../lib/db';
+import { db, Order, AppUser, repairExcessZeroInflationInDatabase } from '../../lib/db';
 import { sanitizeOrderMonetaryValues, summarizeCashierSettlements } from '../../lib/accountingEngine';
 import { formatCurrency, sanitizePersianText } from '../../lib/utils';
 import { useFiscalYear } from '../../lib/useFiscalYear';
@@ -24,31 +24,28 @@ import DateObject from 'react-date-object';
 
 type DatePreset = 'today' | 'yesterday' | 'this_week' | 'this_month' | 'fiscal_year' | 'custom';
 
-export default function ReportsScreen() {
+export default function ReportsScreen({ currentUser: propCurrentUser }: { key?: Key; currentUser?: AppUser }) {
   const [preset, setPreset] = useState<DatePreset>('today');
   const [selectedOrderForEdit, setSelectedOrderForEdit] = useState<Order | null>(null);
 
   const settings = useLiveQuery(() => db.settings.toCollection().first());
   const appUsers = useLiveQuery(() => db.appUsers.toArray()) || [];
-  const activeUserIdStr =
-    typeof window !== 'undefined' ? window.sessionStorage.getItem('arka_active_user_id') : null;
-  const activeUserId = activeUserIdStr ? Number(activeUserIdStr) : null;
   const currentUser =
-    appUsers.find((u) => u.id === activeUserId) ||
+    propCurrentUser ||
     appUsers.find((u) => u.isAdmin) ||
     appUsers[0];
 
   const canEditInvoice =
-    !currentUser ||
-    currentUser.isAdmin ||
-    (currentUser.permissions || []).includes('pos_edit_invoice') ||
-    (currentUser.permissions || []).includes('pos_cancel');
+    Boolean(currentUser) &&
+    (currentUser.isAdmin ||
+      (currentUser.permissions || []).includes('pos_edit_invoice') ||
+      (currentUser.permissions || []).includes('pos_cancel'));
 
   const canDeleteInvoice =
-    !currentUser ||
-    currentUser.isAdmin ||
-    (currentUser.permissions || []).includes('pos_delete_invoice') ||
-    (currentUser.permissions || []).includes('pos_cancel');
+    Boolean(currentUser) &&
+    (currentUser.isAdmin ||
+      (currentUser.permissions || []).includes('pos_delete_invoice') ||
+      (currentUser.permissions || []).includes('pos_cancel'));
 
   const [customRange, setCustomRange] = useState<DateObject[]>([
     new DateObject({ calendar: persian }).subtract(7, 'days'),
@@ -199,7 +196,7 @@ export default function ReportsScreen() {
   }, [filteredOrders]);
 
   return (
-    <div className="flex-1 overflow-y-auto p-2.5 sm:p-6 bg-slate-50">
+    <div className="flex-1 min-h-0 overflow-y-auto p-2.5 sm:p-6 bg-slate-50">
       <div className="max-w-6xl mx-auto space-y-3 sm:space-y-6">
         {/* Header & Filters */}
         <div className="bg-white p-3.5 sm:p-6 rounded-2xl border border-slate-200 flex flex-col md:flex-row justify-between items-start md:items-center gap-3 md:gap-6">

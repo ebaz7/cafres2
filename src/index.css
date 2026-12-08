@@ -223,6 +223,32 @@
 .bg-gradient-to-l { --tw-gradient-position: to left !important; }
 .bg-gradient-to-tl { --tw-gradient-position: to top left !important; }
 
+@layer base {
+  :root {
+    color-scheme: light;
+  }
+
+  input,
+  textarea,
+  select {
+    color: #0f172a;
+    caret-color: #0f172a;
+  }
+
+  input[type="password"] {
+    font-family: system-ui, -apple-system, "Segoe UI", Tahoma, sans-serif !important;
+  }
+
+  input:-webkit-autofill,
+  input:-webkit-autofill:hover,
+  input:-webkit-autofill:focus,
+  textarea:-webkit-autofill,
+  select:-webkit-autofill {
+    -webkit-text-fill-color: #0f172a;
+    -webkit-box-shadow: 0 0 0 1000px #ffffff inset;
+  }
+}
+
 body {
   direction: rtl;
   font-family: "Vazirmatn", "Segoe UI", Tahoma, sans-serif;

@@ -43,6 +43,27 @@ const __dirname = path.dirname(__filename);
 const MASTER_SECRET_SALT = 'ARKA_POS_OFFLINE_SECRET_SALT_2026_x987654321_REST_SYS';
 const MASTER_EMERGENCY_KEY = 'ARKA-9999-MASTER-OVERRIDE-KEY';
 
+function sanitizePersianTextServer(val: any): string {
+  if (val === undefined || val === null) return '';
+  return String(val)
+    .replace(/بانک\s*[\ufffd\?]*\s*م[سس]کن/g, 'بانک مسکن')
+    .replace(/بانک\s*[\ufffd\?]*\s*ملت/g, 'بانک ملت')
+    .replace(/بانک\s*[\ufffd\?]*\s*صادرات/g, 'بانک صادرات')
+    .replace(/بانک\s*[\ufffd\?]*\s*ملی/g, 'بانک ملی')
+    .replace(/ورود[\ufffd\?\s]+بار\s*سلف\s*سرو[ی]?[\ufffd\?]*س?/g, 'ورودی بار سلف سرویس')
+    .replace(/نو[\ufffd\?]+ابه/g, 'نوشابه')
+    .replace(/امیر\s*حسی[\ufffd\?]*(?=\s|$)/g, 'امیر حسین')
+    .replace(/مدیر\s*[\ufffd\?]+\s*ل/g, 'مدیر کل')
+    .replace(/مدیر\s*ل(?=\s|$)/g, 'مدیر کل')
+    .replace(/ورود[\ufffd\?]+/g, 'ورودی')
+    .replace(/سیست[\ufffd\?]+/g, 'سیستم')
+    .replace(/تول[\ufffd\?]+د/g, 'تولید')
+    .replace(/سرو[\ufffd\?]+س/g, 'سرویس')
+    .replace(/آشپزخان[\ufffd\?]+/g, 'آشپزخانه')
+    .replace(/[\ufffd]+/g, '')
+    .trim();
+}
+
 let isAutoBackupRunning = false;
 
 let cachedTsBuildId = '';
@@ -519,8 +540,8 @@ async function startServer() {
   const toStaffSessionUser = (u: typeof appUsers.$inferSelect): StaffSessionUser => ({
     userId: u.id,
     username: u.username,
-    fullName: u.fullName,
-    roleLabel: u.roleLabel,
+    fullName: sanitizePersianTextServer(u.fullName),
+    roleLabel: sanitizePersianTextServer(u.roleLabel),
     isAdmin: Boolean(u.isAdmin),
     permissions: Array.isArray(u.permissions) ? u.permissions.map(String) : [],
   });
@@ -533,16 +554,18 @@ async function startServer() {
         db.select().from(appUsers).where(eq(appUsers.isActive, true)).orderBy(asc(appUsers.id)),
       ]);
       const s = settingsRows[0];
-      res.setHeader('Cache-Control', 'no-cache, no-store');
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0');
+      res.setHeader('CDN-Cache-Control', 'no-store');
+      res.setHeader('Pragma', 'no-cache');
       res.json({
         ok: true,
-        restaurantName: s?.restaurantName || 'سیستم رستورانی و حسابداری آرکا',
-        requireLoginOnStart: Boolean(s?.requireLoginOnStart),
+        restaurantName: sanitizePersianTextServer(s?.restaurantName) || 'سیستم رستورانی و حسابداری آرکا',
+        requireLoginOnStart: userRows.length > 0 ? true : Boolean(s?.requireLoginOnStart),
         users: userRows.map((u) => ({
           id: u.id,
           username: u.username,
-          fullName: u.fullName,
-          roleLabel: u.roleLabel,
+          fullName: sanitizePersianTextServer(u.fullName),
+          roleLabel: sanitizePersianTextServer(u.roleLabel),
           isAdmin: Boolean(u.isAdmin),
         })),
       });
@@ -554,39 +577,37 @@ async function startServer() {
 
   app.post('/api/auth/terminal-session', async (_req, res) => {
     try {
-      const [settingsRows, userRows] = await Promise.all([
-        db.select().from(settings).orderBy(asc(settings.id)),
-        db.select().from(appUsers).where(eq(appUsers.isActive, true)).orderBy(asc(appUsers.id)),
-      ]);
-      const s = settingsRows[0];
-      const requirePin = Boolean(s?.requireLoginOnStart) && userRows.length > 0;
+      const userRows = await db
+        .select()
+        .from(appUsers)
+        .where(eq(appUsers.isActive, true))
+        .orderBy(asc(appUsers.id));
+      const requirePin = userRows.length > 0;
       if (requirePin) {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0');
         res.status(401).json({ ok: false, requirePin: true, error: 'احراز هویت با پین پرسنل فعال است.' });
         return;
       }
 
-      const primaryUser = userRows.find((u) => u.isAdmin) || userRows[0];
-      const sessionUser: StaffSessionUser = primaryUser
-        ? toStaffSessionUser(primaryUser)
-        : {
-            userId: 0,
-            username: 'admin',
-            fullName: 'مدیر سیستم',
-            roleLabel: 'مدیر کل',
-            isAdmin: true,
-            permissions: [],
-          };
+      const sessionUser: StaffSessionUser = {
+        userId: 0,
+        username: 'admin',
+        fullName: 'مدیر سیستم',
+        roleLabel: 'مدیر کل',
+        isAdmin: true,
+        permissions: [],
+      };
 
       const token = signSessionToken(sessionUser);
-      res.setHeader('Cache-Control', 'no-cache, no-store');
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0');
       res.json({
         ok: true,
         token,
         user: {
           id: sessionUser.userId,
           username: sessionUser.username,
-          fullName: sessionUser.fullName,
-          roleLabel: sessionUser.roleLabel,
+          fullName: sanitizePersianTextServer(sessionUser.fullName),
+          roleLabel: sanitizePersianTextServer(sessionUser.roleLabel),
           isAdmin: sessionUser.isAdmin,
           permissions: sessionUser.permissions,
         },
@@ -644,15 +665,15 @@ async function startServer() {
 
       const sessionUser = toStaffSessionUser(targetUser);
       const token = signSessionToken(sessionUser);
-      res.setHeader('Cache-Control', 'no-cache, no-store');
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0');
       res.json({
         ok: true,
         token,
         user: {
           id: targetUser.id,
           username: targetUser.username,
-          fullName: targetUser.fullName,
-          roleLabel: targetUser.roleLabel,
+          fullName: sanitizePersianTextServer(targetUser.fullName),
+          roleLabel: sanitizePersianTextServer(targetUser.roleLabel),
           isAdmin: Boolean(targetUser.isAdmin),
           permissions: sessionUser.permissions,
         },
@@ -1230,8 +1251,44 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    app.use(
+      express.static(distDir, {
+        index: false,
+        setHeaders: (res, filePath) => {
+          const base = path.basename(filePath);
+          if (
+            filePath.endsWith('.html') ||
+            filePath.endsWith('.webmanifest') ||
+            base.includes('sw.js') ||
+            base.includes('registerSW')
+          ) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0');
+            res.setHeader('CDN-Cache-Control', 'no-store');
+            res.setHeader('Cloudflare-CDN-Cache-Control', 'no-store');
+            res.setHeader('Surrogate-Control', 'no-store');
+            res.setHeader('Pragma', 'no-cache');
+            res.setHeader('Expires', '0');
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
+    app.get('*', (req, res) => {
+      const reqPath = req.path || '/';
+      if (
+        reqPath.startsWith('/assets/') ||
+        /\.(js|mjs|css|map|png|jpg|jpeg|svg|ico|woff|woff2|ttf|webp|json)$/i.test(reqPath)
+      ) {
+        res.status(404).type('text/plain').send('Asset Not Found');
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0');
+      res.setHeader('CDN-Cache-Control', 'no-store');
+      res.setHeader('Cloudflare-CDN-Cache-Control', 'no-store');
+      res.setHeader('Surrogate-Control', 'no-store');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

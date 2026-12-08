@@ -55,12 +55,42 @@ function toFloatZero(val: any): number {
 function sanitizePersianText(val: any): string {
   if (val === undefined || val === null) return '';
   return String(val)
-    .replace(/امیر\s*حسی\uFFFD+/g, 'امیر حسین')
-    .replace(/مدیر\s*\uFFFD+ل/g, 'مدیر کل')
-    .replace(/ورود\uFFFD+/g, 'ورودی')
-    .replace(/نو\uFFFD+ابه/g, 'نوشابه')
-    .replace(/\uFFFD+/g, '')
+    .replace(/بانک\s*[\ufffd\?]*\s*م[سس]کن/g, 'بانک مسکن')
+    .replace(/بانک\s*[\ufffd\?]*\s*ملت/g, 'بانک ملت')
+    .replace(/بانک\s*[\ufffd\?]*\s*صادرات/g, 'بانک صادرات')
+    .replace(/بانک\s*[\ufffd\?]*\s*ملی/g, 'بانک ملی')
+    .replace(/ورود[\ufffd\?\s]+بار\s*سلف\s*سرو[ی]?[\ufffd\?]*س?/g, 'ورودی بار سلف سرویس')
+    .replace(/نو[\ufffd\?]+ابه/g, 'نوشابه')
+    .replace(/امیر\s*حسی[\ufffd\?]*(?=\s|$)/g, 'امیر حسین')
+    .replace(/مدیر\s*[\ufffd\?]+\s*ل/g, 'مدیر کل')
+    .replace(/مدیر\s*ل(?=\s|$)/g, 'مدیر کل')
+    .replace(/ورود[\ufffd\?]+/g, 'ورودی')
+    .replace(/سیست[\ufffd\?]+/g, 'سیستم')
+    .replace(/تول[\ufffd\?]+د/g, 'تولید')
+    .replace(/سرو[\ufffd\?]+س/g, 'سرویس')
+    .replace(/آشپزخان[\ufffd\?]+/g, 'آشپزخانه')
+    .replace(/[\ufffd]+/g, '')
     .trim();
+}
+
+function sanitizeJsonStringsDeep(val: any): any {
+  if (typeof val === 'string') {
+    if (val.includes('\ufffd') || /مدیر\s+ل(?=\s|$)/.test(val) || /ورود\s+بار\s+سلف/.test(val)) {
+      return sanitizePersianText(val);
+    }
+    return val;
+  }
+  if (Array.isArray(val)) {
+    return val.map((item) => sanitizeJsonStringsDeep(item));
+  }
+  if (val && typeof val === 'object' && !(val instanceof Date)) {
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = sanitizeJsonStringsDeep(v);
+    }
+    return out;
+  }
+  return val;
 }
 
 function normalizePinServer(raw: any): string {
@@ -112,54 +142,146 @@ function getCanonicalKey(tableName: string, item: any): string {
   }
 }
 
-export async function ensurePostgresFiscalSchema(): Promise<void> {
-  try {
-    await db.execute(
-      sql.raw(`
-        CREATE TABLE IF NOT EXISTS "fiscal_years" (
-          "id" serial PRIMARY KEY,
-          "code" text NOT NULL,
-          "title" text NOT NULL,
-          "start_date" timestamp NOT NULL,
-          "end_date" timestamp NOT NULL,
-          "status" text NOT NULL DEFAULT 'open',
-          "is_closed" boolean NOT NULL DEFAULT false,
-          "closed_at" timestamp,
-          "closing_cutoff_date" timestamp,
-          "closed_by_name" text,
-          "closing_temp_voucher_id" integer,
-          "closing_temp_voucher_number" integer,
-          "closing_final_voucher_id" integer,
-          "closing_final_voucher_number" integer,
-          "opening_voucher_id" integer,
-          "opening_voucher_number" integer,
-          "next_fiscal_year_id" integer,
-          "previous_fiscal_year_id" integer,
-          "closing_summary" jsonb,
-          "notes" text,
-          "created_at" timestamp NOT NULL DEFAULT now(),
-          "updated_at" timestamp DEFAULT now(),
-          "updated_at_ms" bigint NOT NULL DEFAULT 1
-        );
-      `)
+let schemaEnsured = false;
+let schemaEnsurePromise: Promise<void> | null = null;
+
+const REQUIRED_TABLE_DDLS: Record<string, string> = {
+  db_meta: `
+    CREATE TABLE IF NOT EXISTS "db_meta" (
+      "id" serial PRIMARY KEY,
+      "key" text NOT NULL DEFAULT 'primary' UNIQUE,
+      "rev" integer NOT NULL DEFAULT 1,
+      "last_raw_reset_rev" integer NOT NULL DEFAULT 0,
+      "updated_at" timestamp NOT NULL DEFAULT now()
     );
-    const tables = [
-      'orders',
-      'journal_vouchers',
-      'cheques',
-      'inventory_transactions',
-      'kitchen_productions',
-      'cash_closures',
-    ];
-    for (const tbl of tables) {
-      await db.execute(
-        sql.raw(`ALTER TABLE "${tbl}" ADD COLUMN IF NOT EXISTS "fiscal_year_id" integer;`)
+  `,
+  sync_tombstones: `
+    CREATE TABLE IF NOT EXISTS "sync_tombstones" (
+      "id" serial PRIMARY KEY,
+      "table_name" text NOT NULL,
+      "record_key" text NOT NULL,
+      "deleted_at_ms" bigint NOT NULL
+    );
+  `,
+  fiscal_years: `
+    CREATE TABLE IF NOT EXISTS "fiscal_years" (
+      "id" serial PRIMARY KEY,
+      "code" text NOT NULL,
+      "title" text NOT NULL,
+      "start_date" timestamp NOT NULL,
+      "end_date" timestamp NOT NULL,
+      "status" text NOT NULL DEFAULT 'open',
+      "is_closed" boolean NOT NULL DEFAULT false,
+      "closed_at" timestamp,
+      "closing_cutoff_date" timestamp,
+      "closed_by_name" text,
+      "closing_temp_voucher_id" integer,
+      "closing_temp_voucher_number" integer,
+      "closing_final_voucher_id" integer,
+      "closing_final_voucher_number" integer,
+      "opening_voucher_id" integer,
+      "opening_voucher_number" integer,
+      "next_fiscal_year_id" integer,
+      "previous_fiscal_year_id" integer,
+      "closing_summary" jsonb,
+      "notes" text,
+      "created_at" timestamp NOT NULL DEFAULT now(),
+      "updated_at" timestamp DEFAULT now(),
+      "updated_at_ms" bigint NOT NULL DEFAULT 1
+    );
+  `,
+};
+
+const REQUIRED_COLUMNS: Array<{ table: string; column: string; ddl: string }> = [
+  { table: 'orders', column: 'fiscal_year_id', ddl: 'ALTER TABLE "orders" ADD COLUMN IF NOT EXISTS "fiscal_year_id" integer;' },
+  { table: 'journal_vouchers', column: 'fiscal_year_id', ddl: 'ALTER TABLE "journal_vouchers" ADD COLUMN IF NOT EXISTS "fiscal_year_id" integer;' },
+  { table: 'journal_vouchers', column: 'salary_period_key', ddl: 'ALTER TABLE "journal_vouchers" ADD COLUMN IF NOT EXISTS "salary_period_key" text;' },
+  { table: 'journal_vouchers', column: 'bank_id', ddl: 'ALTER TABLE "journal_vouchers" ADD COLUMN IF NOT EXISTS "bank_id" integer;' },
+  { table: 'journal_vouchers', column: 'bank_name', ddl: 'ALTER TABLE "journal_vouchers" ADD COLUMN IF NOT EXISTS "bank_name" text;' },
+  { table: 'cheques', column: 'fiscal_year_id', ddl: 'ALTER TABLE "cheques" ADD COLUMN IF NOT EXISTS "fiscal_year_id" integer;' },
+  { table: 'inventory_transactions', column: 'fiscal_year_id', ddl: 'ALTER TABLE "inventory_transactions" ADD COLUMN IF NOT EXISTS "fiscal_year_id" integer;' },
+  { table: 'kitchen_productions', column: 'fiscal_year_id', ddl: 'ALTER TABLE "kitchen_productions" ADD COLUMN IF NOT EXISTS "fiscal_year_id" integer;' },
+  { table: 'cash_closures', column: 'fiscal_year_id', ddl: 'ALTER TABLE "cash_closures" ADD COLUMN IF NOT EXISTS "fiscal_year_id" integer;' },
+  { table: 'settings', column: 'quick_beverages_currency_synced', ddl: 'ALTER TABLE "settings" ADD COLUMN IF NOT EXISTS "quick_beverages_currency_synced" boolean DEFAULT true;' },
+];
+
+export async function ensurePostgresFiscalSchema(forceRefresh: boolean = false): Promise<void> {
+  if (schemaEnsured && !forceRefresh) return;
+  if (schemaEnsurePromise && !forceRefresh) return schemaEnsurePromise;
+
+  const run = async () => {
+    try {
+      const colRes: any = await db.execute(
+        sql.raw(`
+          SELECT table_name, column_name
+          FROM information_schema.columns
+          WHERE table_schema = 'public';
+        `)
       );
+      const existingColsByTable = new Map<string, Set<string>>();
+      const rows = Array.isArray(colRes?.rows) ? colRes.rows : Array.isArray(colRes) ? colRes : [];
+      for (const r of rows) {
+        const t = String(r.table_name || '');
+        const c = String(r.column_name || '');
+        if (!t) continue;
+        if (!existingColsByTable.has(t)) existingColsByTable.set(t, new Set());
+        if (c) existingColsByTable.get(t)!.add(c);
+      }
+
+      const ddlStatements: string[] = [];
+      for (const [tbl, ddl] of Object.entries(REQUIRED_TABLE_DDLS)) {
+        if (!existingColsByTable.has(tbl)) {
+          ddlStatements.push(ddl);
+        }
+      }
+      for (const reqCol of REQUIRED_COLUMNS) {
+        const tblCols = existingColsByTable.get(reqCol.table);
+        if (tblCols && !tblCols.has(reqCol.column)) {
+          ddlStatements.push(reqCol.ddl);
+        }
+      }
+
+      if (ddlStatements.length > 0) {
+        try {
+          for (const stmt of ddlStatements) {
+            await db.execute(sql.raw(stmt));
+          }
+        } catch (ddlErr: any) {
+          const errCode = ddlErr?.code || ddlErr?.cause?.code;
+          if (errCode === '42501' && process.env.SQL_ADMIN_USER && process.env.SQL_ADMIN_PASSWORD) {
+            const { Pool } = await import('pg');
+            const adminPool = new Pool({
+              host: process.env.SQL_HOST,
+              user: process.env.SQL_ADMIN_USER,
+              password: process.env.SQL_ADMIN_PASSWORD,
+              database: process.env.SQL_DB_NAME,
+              max: 2,
+              connectionTimeoutMillis: 10000,
+            });
+            try {
+              for (const stmt of ddlStatements) {
+                await adminPool.query(stmt);
+              }
+            } finally {
+              await adminPool.end().catch(() => {});
+            }
+          } else {
+            throw ddlErr;
+          }
+        }
+      }
+
+      await ensureDefaultFiscalYearAndAccountsInPg(db);
+      schemaEnsured = true;
+    } catch (error) {
+      console.warn('ensurePostgresFiscalSchema warning:', error);
+    } finally {
+      schemaEnsurePromise = null;
     }
-    await ensureDefaultFiscalYearAndAccountsInPg(db);
-  } catch (error) {
-    console.warn('ensurePostgresFiscalSchema warning:', error);
-  }
+  };
+
+  schemaEnsurePromise = run();
+  return schemaEnsurePromise;
 }
 
 /**
@@ -238,28 +360,8 @@ export async function getDbMeta() {
 }
 
 export async function exportFullDatabaseFromPg() {
-  try {
-    const [
-      meta,
-      settingsRows,
-      appUsersRows,
-      categoriesRows,
-      menuItemsRows,
-      customersRows,
-      ordersRows,
-      accountsRows,
-      bankAccountsRows,
-      personsRows,
-      vouchersRows,
-      chequesRows,
-      materialsRows,
-      invTxRows,
-      recipesRows,
-      kitchenRows,
-      closuresRows,
-      fiscalYearRows,
-      tombstoneRows,
-    ] = await Promise.all([
+  const fetchSnapshot = async () => {
+    return await Promise.all([
       getDbMeta(),
       db.select().from(settings).orderBy(asc(settings.id)),
       db.select().from(appUsers).orderBy(asc(appUsers.id)),
@@ -280,6 +382,43 @@ export async function exportFullDatabaseFromPg() {
       db.select().from(fiscalYears).orderBy(asc(fiscalYears.startDate)),
       db.select().from(syncTombstones),
     ]);
+  };
+
+  try {
+    let snapshot;
+    try {
+      snapshot = await fetchSnapshot();
+    } catch (firstErr: any) {
+      const code = firstErr?.code || firstErr?.cause?.code;
+      if (code === '42703' || code === '42P01') {
+        await ensurePostgresFiscalSchema(true);
+        snapshot = await fetchSnapshot();
+      } else {
+        throw firstErr;
+      }
+    }
+
+    const [
+      meta,
+      settingsRows,
+      appUsersRows,
+      categoriesRows,
+      menuItemsRows,
+      customersRows,
+      ordersRows,
+      accountsRows,
+      bankAccountsRows,
+      personsRows,
+      vouchersRows,
+      chequesRows,
+      materialsRows,
+      invTxRows,
+      recipesRows,
+      kitchenRows,
+      closuresRows,
+      fiscalYearRows,
+      tombstoneRows,
+    ] = snapshot;
 
     const deletedRecordsV3: Record<string, Record<string, number>> = {};
     for (const t of tombstoneRows) {
@@ -314,10 +453,10 @@ export async function exportFullDatabaseFromPg() {
         invoiceNumber: o.invoiceNumber,
         createdAt: o.createdAt,
         customerPhone: o.customerPhone,
-        customerName: o.customerName ?? undefined,
+        customerName: sanitizePersianText(o.customerName) || undefined,
         customerSubscriptionCode: o.customerSubscriptionCode ?? undefined,
-        customerAddress: o.customerAddress ?? undefined,
-        items: o.items || [],
+        customerAddress: sanitizePersianText(o.customerAddress) || undefined,
+        items: sanitizeJsonStringsDeep(o.items || []),
         subtotal: o.subtotal,
         discountType: o.discountType,
         discountValue: o.discountValue,
@@ -331,10 +470,10 @@ export async function exportFullDatabaseFromPg() {
         selfServiceHalfPriceGuests: o.selfServiceHalfPriceGuests ?? undefined,
         selfServiceUnitPrice: o.selfServiceUnitPrice ?? undefined,
         selfServiceHalfPriceUnitPrice: o.selfServiceHalfPriceUnitPrice ?? undefined,
-        selfServiceDrinkNote: o.selfServiceDrinkNote ?? undefined,
+        selfServiceDrinkNote: sanitizePersianText(o.selfServiceDrinkNote) || undefined,
         paymentMethod: o.paymentMethod ?? undefined,
         bankId: o.bankId ?? undefined,
-        bankName: o.bankName ?? undefined,
+        bankName: sanitizePersianText(o.bankName) || undefined,
         cashAmount: o.cashAmount ?? undefined,
         cardAmount: o.cardAmount ?? undefined,
         personId: o.personId ?? undefined,
@@ -345,9 +484,9 @@ export async function exportFullDatabaseFromPg() {
       })),
       settings: settingsRows.map((s) => ({
         id: s.id,
-        restaurantName: s.restaurantName,
+        restaurantName: sanitizePersianText(s.restaurantName),
         phone: s.phone,
-        address: s.address,
+        address: sanitizePersianText(s.address),
         website: s.website,
         instagram: s.instagram,
         telegram: s.telegram,
@@ -357,12 +496,12 @@ export async function exportFullDatabaseFromPg() {
         requireCustomerPhone: s.requireCustomerPhone,
         currencyUnit: s.currencyUnit as 'toman' | 'rial',
         selfServicePricePerPerson: s.selfServicePricePerPerson,
-        selfServiceTitle: s.selfServiceTitle,
+        selfServiceTitle: sanitizePersianText(s.selfServiceTitle),
         defaultSodaPrice: s.defaultSodaPrice,
         defaultDoughPrice: s.defaultDoughPrice,
         defaultWaterPrice: s.defaultWaterPrice,
         defaultDelsterPrice: s.defaultDelsterPrice,
-        quickBeverages: s.quickBeverages ?? [],
+        quickBeverages: sanitizeJsonStringsDeep(s.quickBeverages ?? []),
         defaultInvoiceMode: s.defaultInvoiceMode as 'self_service' | 'standard',
         lockSelfServiceMode: s.lockSelfServiceMode,
         autoPrintReceipt: s.autoPrintReceipt ?? false,
@@ -376,10 +515,10 @@ export async function exportFullDatabaseFromPg() {
         telegramChatId: s.telegramChatId,
         baleBotToken: s.baleBotToken,
         baleChatId: s.baleChatId,
-        lastAutoBackupAt: s.lastAutoBackupAt ?? undefined,
-        lastAutoBackupStatus: s.lastAutoBackupStatus ?? undefined,
+        lastAutoBackupAt: sanitizePersianText(s.lastAutoBackupAt) || undefined,
+        lastAutoBackupStatus: sanitizePersianText(s.lastAutoBackupStatus) || undefined,
         isRawInitialized: s.isRawInitialized,
-        requireLoginOnStart: s.requireLoginOnStart,
+        requireLoginOnStart: Boolean(s.requireLoginOnStart),
         autoBackupBeforeUpdate: s.autoBackupBeforeUpdate,
         hideCostPriceFromKitchen: s.hideCostPriceFromKitchen,
         centralLicenseInfo: s.centralLicenseInfo ?? undefined,
@@ -587,9 +726,9 @@ export async function exportFullDatabaseFromPg() {
       appUsers: appUsersRows.map((u) => ({
         id: u.id,
         username: u.username,
-        fullName: u.fullName,
+        fullName: sanitizePersianText(u.fullName),
         pin: u.pin,
-        roleLabel: u.roleLabel,
+        roleLabel: sanitizePersianText(u.roleLabel),
         isAdmin: u.isAdmin,
         permissions: u.permissions || [],
         isActive: u.isActive,
@@ -839,7 +978,7 @@ async function applySnapshotUpsertInTx(
           lastAutoBackupAt: sanitizePersianText(s.lastAutoBackupAt ?? ex?.lastAutoBackupAt) || null,
           lastAutoBackupStatus: sanitizePersianText(s.lastAutoBackupStatus ?? ex?.lastAutoBackupStatus) || null,
           isRawInitialized: Boolean(s.isRawInitialized ?? ex?.isRawInitialized ?? false),
-          requireLoginOnStart: Boolean(s.requireLoginOnStart ?? ex?.requireLoginOnStart ?? false),
+          requireLoginOnStart: Boolean(s.requireLoginOnStart ?? ex?.requireLoginOnStart ?? true),
           autoBackupBeforeUpdate: Boolean(s.autoBackupBeforeUpdate ?? ex?.autoBackupBeforeUpdate ?? true),
           hideCostPriceFromKitchen: Boolean(s.hideCostPriceFromKitchen ?? ex?.hideCostPriceFromKitchen ?? false),
           centralLicenseInfo: s.centralLicenseInfo ?? ex?.centralLicenseInfo ?? null,

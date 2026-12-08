@@ -20,7 +20,7 @@ import {
   summarizeCashierSettlements,
   JournalLine,
 } from '../../lib/accountingEngine';
-import { formatCurrency, getCurrencyLabel, setGlobalCurrencyUnit } from '../../lib/utils';
+import { formatCurrency, getCurrencyLabel, sanitizePersianText, setGlobalCurrencyUnit } from '../../lib/utils';
 import { pushToCentralServer } from '../../lib/networkSync';
 import { useFiscalYear } from '../../lib/useFiscalYear';
 import {
@@ -295,7 +295,7 @@ export default function POSScreen({
             didSettingsPriceChange && tab.selfServiceGuests === 0 && (settingsPrice ?? 0) > 0
               ? 1
               : tab.selfServiceGuests,
-          selfServiceDrinkNote: tab.selfServiceDrinkNote || settings?.selfServiceTitle || '',
+          selfServiceDrinkNote: sanitizePersianText(tab.selfServiceDrinkNote || settings?.selfServiceTitle || ''),
           bankId: tab.bankId ?? defaultBank?.id,
         }))
       );
@@ -517,7 +517,7 @@ export default function POSScreen({
         selfServiceGuests: unitPrice > 0 ? 1 : 0,
         selfServiceHalfPriceGuests: 0,
         selfServiceUnitPrice: unitPrice,
-        selfServiceDrinkNote: settings?.selfServiceTitle || '',
+        selfServiceDrinkNote: sanitizePersianText(settings?.selfServiceTitle || ''),
         customerPhone: '',
         customerName: '',
         customerSubscriptionCode: '',
@@ -545,7 +545,7 @@ export default function POSScreen({
           selfServiceGuests: unitPrice > 0 ? 1 : 0,
           selfServiceHalfPriceGuests: 0,
           selfServiceUnitPrice: unitPrice,
-          selfServiceDrinkNote: settings?.selfServiceTitle || '',
+          selfServiceDrinkNote: sanitizePersianText(settings?.selfServiceTitle || ''),
           customerPhone: '',
           customerName: '',
           customerSubscriptionCode: '',
@@ -730,7 +730,7 @@ export default function POSScreen({
                 ? [
                     {
                       menuItemId: -1,
-                      name: `${settings?.selfServiceTitle || 'ورودی بار سلف سرویس + نوشابه'} (${clampedGuests} نفر تمام‌بها)`,
+                      name: `${sanitizePersianText(settings?.selfServiceTitle) || 'ورودی بار سلف سرویس + نوشابه'} (${clampedGuests} نفر تمام‌بها)`,
                       price: activeTab.selfServiceUnitPrice,
                       quantity: clampedGuests,
                     },
@@ -1586,7 +1586,7 @@ export default function POSScreen({
                       </label>
                       <input
                         type="text"
-                        value={activeTab.selfServiceDrinkNote || ''}
+                        value={sanitizePersianText(activeTab.selfServiceDrinkNote || '')}
                         onChange={(e) => updateActiveTab({ selfServiceDrinkNote: e.target.value })}
                         placeholder="مثال: نوشابه قوطی + استفاده از بار سلف سرویس"
                         className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-teal-600"

@@ -626,7 +626,7 @@ export const NodeRoleManagerModal: React.FC<NodeRoleManagerModalProps> = ({
                 value={adminPin}
                 onChange={(e) => setAdminPin(e.target.value)}
                 placeholder="پین‌کد یا رمز عبور مدیر..."
-                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 font-mono text-center text-sm font-bold focus:outline-hidden focus:border-emerald-500"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 caret-slate-900 placeholder:text-slate-400 font-mono text-center text-sm font-bold focus:outline-hidden focus:border-emerald-500"
                 dir="ltr"
                 autoFocus
               />

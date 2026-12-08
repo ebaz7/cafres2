@@ -62,6 +62,8 @@ import {
   loginWithStaffPin,
   clearSessionToken,
   setSessionLockedByUser,
+  isSessionLockedByUser,
+  isDesktopAppRuntime,
   type AuthBootstrapInfo,
 } from './lib/authSession';
 import {
@@ -156,7 +158,10 @@ function AppContent() {
         if (cancelled) return;
         if (info) {
           setBootstrapInfo(info);
-          if (info.requireLoginOnStart && info.users.length > 0) {
+          const mustRequireLogin =
+            info.users.length > 0 &&
+            (info.requireLoginOnStart || isSessionLockedByUser() || !isDesktopAppRuntime());
+          if (mustRequireLogin) {
             setIsLocked(true);
             setHasCheckedStartLock(true);
             setHasApiSession(false);
@@ -184,9 +189,14 @@ function AppContent() {
         ]);
         if (cancelled) return;
         const activeLocal = localUsers.filter((u) => u.isActive !== false);
-        const savedSession = window.sessionStorage.getItem('arka_active_user_id');
-        if (localSetting?.requireLoginOnStart && activeLocal.length > 0 && !savedSession) {
+        const mustRequireOfflineLogin =
+          activeLocal.length > 0 &&
+          (localSetting?.requireLoginOnStart || isSessionLockedByUser() || !isDesktopAppRuntime());
+        if (mustRequireOfflineLogin) {
           setIsLocked(true);
+          setHasCheckedStartLock(true);
+          setHasApiSession(false);
+          return;
         }
         setHasCheckedStartLock(true);
         setHasApiSession(true);
@@ -368,12 +378,11 @@ function AppContent() {
     setGlobalCurrencyUnit(settings.currencyUnit);
   }
 
-  // Check if requireLoginOnStart is enabled when settings load
+  // Check if login lock is required when settings load
   useEffect(() => {
     if (settings && !hasCheckedStartLock) {
       setHasCheckedStartLock(true);
-      const savedSession = window.sessionStorage.getItem('arka_active_user_id');
-      if (settings.requireLoginOnStart && !savedSession) {
+      if (settings.requireLoginOnStart || isSessionLockedByUser() || !isDesktopAppRuntime()) {
         setIsLocked(true);
       }
     }
@@ -491,6 +500,7 @@ function AppContent() {
     } catch {}
     clearSessionToken();
     setSessionLockedByUser(true);
+    setHasApiSession(false);
     setSelectedLoginUser(currentUser || loginUsersList[0] || null);
     setPinValueSync('');
     setLoginError('');
@@ -502,6 +512,7 @@ function AppContent() {
 
   const completeUserLogin = (targetUser: AppUser) => {
     setCurrentUserId(targetUser.id || null);
+    setSessionLockedByUser(false);
     try {
       if (targetUser.id) {
         window.sessionStorage.setItem('arka_active_user_id', String(targetUser.id));
@@ -815,7 +826,7 @@ function AppContent() {
                   }}
                   placeholder="••••"
                   autoFocus={isDesktopFinePointer}
-                  className="w-full px-10 py-3 rounded-xl border-2 border-slate-300 focus:border-teal-600 focus:outline-none text-center font-mono text-lg font-extrabold tracking-widest"
+                  className="w-full px-10 py-3 rounded-xl border-2 border-slate-300 bg-white text-slate-900 caret-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:outline-none text-center font-mono text-lg font-extrabold tracking-widest"
                   dir="ltr"
                 />
                 <KeyRound

@@ -219,7 +219,7 @@ export default function FirstTimeAdminSetup({ settings, onCompleted }: Props) {
                   value={pin}
                   onChange={(e) => setPin(e.target.value)}
                   placeholder="حداقل ۴ رقم"
-                  className="w-full pl-3 pr-9 py-2.5 rounded-xl border border-slate-300 font-mono text-center tracking-widest font-bold focus:border-teal-600 focus:ring-2 focus:ring-teal-100 outline-hidden"
+                  className="w-full pl-3 pr-9 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 caret-slate-900 placeholder:text-slate-400 font-mono text-center tracking-widest font-bold focus:border-teal-600 focus:ring-2 focus:ring-teal-100 outline-hidden"
                   dir="ltr"
                 />
                 <KeyRound size={16} className="absolute right-3 top-3 text-slate-400" />
@@ -236,7 +236,7 @@ export default function FirstTimeAdminSetup({ settings, onCompleted }: Props) {
                 value={confirmPin}
                 onChange={(e) => setConfirmPin(e.target.value)}
                 placeholder="تکرار رمز عبور"
-                className="w-full px-3 py-2.5 rounded-xl border border-slate-300 font-mono text-center tracking-widest font-bold focus:border-teal-600 focus:ring-2 focus:ring-teal-100 outline-hidden"
+                className="w-full px-3 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 caret-slate-900 placeholder:text-slate-400 font-mono text-center tracking-widest font-bold focus:border-teal-600 focus:ring-2 focus:ring-teal-100 outline-hidden"
                 dir="ltr"
               />
             </div>

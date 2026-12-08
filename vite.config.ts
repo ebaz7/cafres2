@@ -79,6 +79,22 @@ export default defineConfig(() => {
       // Target Chrome 105+ so Windows 7 (Chrome 109) and all modern browsers render CSS & JS cleanly
       target: ['es2020', 'chrome105', 'edge105', 'safari15'],
       cssTarget: ['chrome105', 'edge105', 'safari15'],
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return;
+            if (id.includes('/react/') || id.includes('/react-dom/') || id.includes('/scheduler/')) {
+              return 'vendor-react';
+            }
+            if (id.includes('/lucide-react/') || id.includes('/motion/') || id.includes('/framer-motion/')) {
+              return 'vendor-ui';
+            }
+            if (id.includes('/dexie') || id.includes('/date-fns') || id.includes('/react-multi-date-picker') || id.includes('/react-to-print')) {
+              return 'vendor-data';
+            }
+          },
+        },
+      },
     },
     resolve: {
       alias: {

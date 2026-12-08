@@ -66,13 +66,47 @@ export function sanitizePersianText(val: any): string {
     .replace(/بانک\s*[\ufffd\?]*\s*ملت/g, 'بانک ملت')
     .replace(/بانک\s*[\ufffd\?]*\s*صادرات/g, 'بانک صادرات')
     .replace(/بانک\s*[\ufffd\?]*\s*ملی/g, 'بانک ملی')
-    .replace(/ورود[\ufffd\?]*\s*بار\s*سلف\s*سرویس/g, 'ورودی بار سلف سرویس')
-    .replace(/نو[\ufffd\?]*ابه/g, 'نوشابه')
-    .replace(/امیر\s*حسی[\ufffd\?]+/g, 'امیر حسین')
-    .replace(/مدیر\s*[\ufffd\?]+ل/g, 'مدیر کل')
+    .replace(/ورود[\ufffd\?\s]+بار\s*سلف\s*سرو[ی]?[\ufffd\?]*س?/g, 'ورودی بار سلف سرویس')
+    .replace(/نو[\ufffd\?]+ابه/g, 'نوشابه')
+    .replace(/امیر\s*حسی[\ufffd\?]*(?=\s|$)/g, 'امیر حسین')
+    .replace(/مدیر\s*[\ufffd\?]+\s*ل/g, 'مدیر کل')
+    .replace(/مدیر\s*ل(?=\s|$)/g, 'مدیر کل')
     .replace(/ورود[\ufffd\?]+/g, 'ورودی')
+    .replace(/سیست[\ufffd\?]+/g, 'سیستم')
+    .replace(/تول[\ufffd\?]+د/g, 'تولید')
+    .replace(/سرو[\ufffd\?]+س/g, 'سرویس')
+    .replace(/آشپزخان[\ufffd\?]+/g, 'آشپزخانه')
     .replace(/[\ufffd]+/g, '')
     .trim();
+}
+
+export function sanitizeDatabaseStringsDeep<T>(value: T): T {
+  if (typeof value === 'string') {
+    if (value.includes('\ufffd') || /مدیر\s+ل(?=\s|$)/.test(value) || /ورود\s+بار\s+سلف/.test(value)) {
+      return sanitizePersianText(value) as unknown as T;
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const next = value.map((item) => {
+      const cleaned = sanitizeDatabaseStringsDeep(item);
+      if (cleaned !== item) changed = true;
+      return cleaned;
+    });
+    return (changed ? next : value) as unknown as T;
+  }
+  if (value && typeof value === 'object' && !(value instanceof Date)) {
+    const out: Record<string, any> = {};
+    let changed = false;
+    for (const [k, v] of Object.entries(value as Record<string, any>)) {
+      const cleaned = sanitizeDatabaseStringsDeep(v);
+      if (cleaned !== v) changed = true;
+      out[k] = cleaned;
+    }
+    return (changed ? out : value) as T;
+  }
+  return value;
 }
 
 /**

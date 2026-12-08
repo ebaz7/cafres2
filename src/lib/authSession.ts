@@ -22,9 +22,17 @@ export interface AuthenticatedStaffUser {
   permissions: string[];
 }
 
+const LOCKED_SESSION_STORAGE_KEY = 'arka_session_locked';
+
 // Strict in-memory session token (never stored in localStorage/sessionStorage)
 let inMemorySessionToken: string | null = null;
-let sessionLockedByUser = false;
+let sessionLockedByUser = (() => {
+  try {
+    return typeof window !== 'undefined' && window.sessionStorage.getItem(LOCKED_SESSION_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+})();
 
 export function setAuthToken(token: string | null): void {
   inMemorySessionToken = token && token.trim() ? token.trim() : null;
@@ -40,18 +48,31 @@ export function clearSessionToken(): void {
 
 export function setSessionLockedByUser(locked: boolean): void {
   sessionLockedByUser = locked;
+  try {
+    if (typeof window !== 'undefined') {
+      if (locked) {
+        window.sessionStorage.setItem(LOCKED_SESSION_STORAGE_KEY, '1');
+      } else {
+        window.sessionStorage.removeItem(LOCKED_SESSION_STORAGE_KEY);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export function isSessionLockedByUser(): boolean {
-  return sessionLockedByUser;
+  if (sessionLockedByUser) return true;
+  try {
+    return typeof window !== 'undefined' && window.sessionStorage.getItem(LOCKED_SESSION_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
 }
 
-function resolveAuthBaseUrl(customBaseUrl?: string): string {
-  if (customBaseUrl && customBaseUrl.trim()) {
-    return customBaseUrl.trim().replace(/\/+$/, '');
-  }
-  if (typeof window === 'undefined') return 'http://127.0.0.1:3000';
-  const isDesktop = Boolean(
+export function isDesktopAppRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
+  return Boolean(
     window.location.protocol === 'tauri:' ||
       window.location.protocol === 'file:' ||
       window.location.origin.includes('tauri') ||
@@ -60,6 +81,14 @@ function resolveAuthBaseUrl(customBaseUrl?: string): string {
       (window as any).arkaDesktop ||
       (window as any).__ARKA_DESKTOP_MODE__
   );
+}
+
+function resolveAuthBaseUrl(customBaseUrl?: string): string {
+  if (customBaseUrl && customBaseUrl.trim()) {
+    return customBaseUrl.trim().replace(/\/+$/, '');
+  }
+  if (typeof window === 'undefined') return 'http://127.0.0.1:3000';
+  const isDesktop = isDesktopAppRuntime();
   if (!isDesktop && window.location.origin.startsWith('http')) {
     return window.location.origin.replace(/\/+$/, '');
   }
@@ -185,7 +214,7 @@ export async function loginWithStaffPin(
       };
     }
     inMemorySessionToken = String(data.token);
-    sessionLockedByUser = false;
+    setSessionLockedByUser(false);
     return {
       ok: true,
       token: inMemorySessionToken,
@@ -201,7 +230,7 @@ export async function loginWithStaffPin(
 }
 
 export async function tryRefreshTerminalSessionIfAllowed(customBaseUrl?: string): Promise<string | null> {
-  if (sessionLockedByUser) return null;
+  if (isSessionLockedByUser() || !isDesktopAppRuntime()) return null;
   const res = await initTerminalSession(customBaseUrl);
   if (res.ok && res.token) {
     return res.token;

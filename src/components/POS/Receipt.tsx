@@ -1,5 +1,5 @@
 import React from 'react';
-import { formatCurrency } from '../../lib/utils';
+import { formatCurrency, sanitizePersianText } from '../../lib/utils';
 import { Order, AppSettings } from '../../lib/db';
 import { format } from 'date-fns-jalali';
 
@@ -43,7 +43,7 @@ export const Receipt = React.forwardRef<HTMLDivElement, ReceiptProps>(({ order, 
           />
         )}
         <h1 className="text-[15px] font-bold mb-0.5 tracking-tight">
-          {settings.restaurantName || 'رستوران و سلف سرویس آرکا'}
+          {sanitizePersianText(settings.restaurantName) || 'رستوران و سلف سرویس آرکا'}
         </h1>
         {hasSelfServiceGuests ? (
           <div className="mt-1 inline-block border-2 border-black px-2 py-0.5 font-black text-[11px] rounded">
@@ -172,7 +172,7 @@ export const Receipt = React.forwardRef<HTMLDivElement, ReceiptProps>(({ order, 
             )}
           </div>
           {order.selfServiceDrinkNote && (
-            <div className="text-[9.5px] text-gray-700">توضیحات: {order.selfServiceDrinkNote}</div>
+            <div className="text-[9.5px] text-gray-700">توضیحات: {sanitizePersianText(order.selfServiceDrinkNote)}</div>
           )}
         </div>
       )}

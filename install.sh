@@ -1434,12 +1434,16 @@ server {
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_max_temp_file_size 0;
         proxy_read_timeout 120s;
         proxy_send_timeout 120s;
     }
 }
 EOF
-    mkdir -p /var/www/html
+    mkdir -p /var/www/html /var/lib/nginx/body /var/lib/nginx/proxy /var/cache/nginx
+    chown -R www-data:www-data /var/lib/nginx /var/cache/nginx 2>/dev/null || true
     ln -sf /etc/nginx/sites-available/arka-restaurant.conf /etc/nginx/sites-enabled/arka-restaurant.conf
     rm -f /etc/nginx/sites-enabled/default 2>/dev/null || true
     nginx -t && systemctl enable --now nginx && systemctl reload nginx || systemctl restart nginx || true
@@ -1517,6 +1521,9 @@ server {
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_cache_bypass \$http_upgrade;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_max_temp_file_size 0;
         proxy_read_timeout 120s;
         proxy_send_timeout 120s;
     }
@@ -1592,6 +1599,9 @@ server {
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_cache_bypass \$http_upgrade;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_max_temp_file_size 0;
         proxy_read_timeout 120s;
         proxy_send_timeout 120s;
     }
@@ -1617,11 +1627,16 @@ server {
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_cache_bypass \$http_upgrade;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_max_temp_file_size 0;
         proxy_read_timeout 120s;
         proxy_send_timeout 120s;
     }
 }
 EOF
+    mkdir -p /var/lib/nginx/body /var/lib/nginx/proxy /var/cache/nginx
+    chown -R www-data:www-data /var/lib/nginx /var/cache/nginx 2>/dev/null || true
     ln -sf /etc/nginx/sites-available/arka-restaurant.conf /etc/nginx/sites-enabled/arka-restaurant.conf
     rm -f /etc/nginx/sites-enabled/default 2>/dev/null || true
     nginx -t && systemctl enable --now nginx && systemctl reload nginx || systemctl restart nginx || true
@@ -2058,10 +2073,19 @@ update_app_post_pull() {
         if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
             apt-get install -y nodejs npm || true
         fi
-        export NODE_OPTIONS="--max-old-space-size=1536"
-        if ! (install_npm_dependencies "web" && npm run build); then
-            echo "[!] WARNING: Frontend build failed! Previous dist/ may still be active."
+        rm -rf /tmp/arka_dist_prev
+        if [ -d "$INSTALL_DIR/dist" ] && [ -f "$INSTALL_DIR/dist/index.html" ]; then
+            cp -rf "$INSTALL_DIR/dist" /tmp/arka_dist_prev 2>/dev/null || true
         fi
+        export NODE_OPTIONS="--max-old-space-size=1536"
+        if ! (install_npm_dependencies "web" && npm run build) || [ ! -f "$INSTALL_DIR/dist/index.html" ]; then
+            echo "[!] WARNING: Frontend build failed! Restoring previous working dist/ bundle..."
+            if [ -d "/tmp/arka_dist_prev" ] && [ -f "/tmp/arka_dist_prev/index.html" ]; then
+                rm -rf "$INSTALL_DIR/dist"
+                cp -rf /tmp/arka_dist_prev "$INSTALL_DIR/dist"
+            fi
+        fi
+        rm -rf /tmp/arka_dist_prev
     fi
 
     local SERVER_IP
@@ -2070,10 +2094,15 @@ update_app_post_pull() {
     HOST_NAME=$(hostname 2>/dev/null || echo "linux-server")
 
     echo "[+] Step 4/4: Restarting services on active port ${PUBLIC_PORT_DISPLAY}..."
-    # Ensure Nginx allows up to 100MB sync payloads (fixes HTTP 413 on large databases)
+    # Ensure Nginx allows 100MB payloads and disables >64KB proxy temp-file buffering (fixes curl 18 truncation)
+    mkdir -p /var/lib/nginx/body /var/lib/nginx/proxy /var/cache/nginx 2>/dev/null || true
+    chown -R www-data:www-data /var/lib/nginx /var/cache/nginx 2>/dev/null || true
     if [ -f "/etc/nginx/sites-available/arka-restaurant.conf" ]; then
         if ! grep -q "client_max_body_size" /etc/nginx/sites-available/arka-restaurant.conf; then
             sed -i '/server_name/a \    client_max_body_size 100M;' /etc/nginx/sites-available/arka-restaurant.conf 2>/dev/null || true
+        fi
+        if ! grep -q "proxy_buffering off" /etc/nginx/sites-available/arka-restaurant.conf; then
+            sed -i '/proxy_pass /a \        proxy_buffering off;\n        proxy_request_buffering off;\n        proxy_max_temp_file_size 0;' /etc/nginx/sites-available/arka-restaurant.conf 2>/dev/null || true
         fi
         nginx -t 2>/dev/null && systemctl reload nginx 2>/dev/null || true
     fi

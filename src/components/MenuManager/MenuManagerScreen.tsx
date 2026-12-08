@@ -189,7 +189,7 @@ export default function MenuManagerScreen() {
   };
 
   return (
-    <div className="flex-1 flex flex-col md:flex-row h-full overflow-hidden">
+    <div className="flex-1 min-h-0 flex flex-col md:flex-row h-full overflow-hidden">
       {/* Categories Bar (Horizontal on Mobile, Sidebar on Desktop) */}
       <div className="w-full md:w-72 lg:w-80 bg-white border-b md:border-b-0 md:border-l border-slate-200 flex flex-col shrink-0">
         <div className="p-3 md:p-5 border-b border-slate-100 flex justify-between items-center bg-slate-50">
@@ -253,7 +253,7 @@ export default function MenuManagerScreen() {
       </div>
 
       {/* Menu Items Area */}
-      <div className="flex-1 flex flex-col bg-slate-50 overflow-hidden">
+      <div className="flex-1 min-h-0 flex flex-col bg-slate-50 overflow-hidden">
         {selectedCategoryId ? (
           <>
             <div className="p-3 md:p-5 bg-white border-b border-slate-200 flex justify-between items-center shrink-0">
