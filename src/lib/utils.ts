@@ -124,6 +124,35 @@ export function normalizePinCode(raw: string | number | undefined | null): strin
     .trim();
 }
 
+export async function copyTextSafe(text: string): Promise<boolean> {
+  if (!text || typeof window === 'undefined') return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback to execCommand copy for non-HTTPS LAN environments
+  }
+  if (typeof document === 'undefined') return false;
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.left = '-9999px';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  try {
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    document.body.removeChild(textarea);
+  }
+}
+
 const ACCOUNT_NAME_BY_CODE = new Map<string, string>(
   DEFAULT_CHART_OF_ACCOUNTS.map((a) => [String(a.code), a.name])
 );
